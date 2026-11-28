@@ -1,6 +1,6 @@
-<p align="center"><img src="docs/assets/banner.png" alt="gitq: local git repository browser" width="880"></p>
+<p align="center"><img src="docs/assets/banner.png" alt="gitq: Desktop app to browse local Git repositories with a GitHub-like UI" width="880"></p>
 
-<p align="center"><strong>local git repository browser</strong></p>
+<p align="center"><strong>Desktop app to browse local Git repositories with a GitHub-like UI</strong></p>
 
 <p align="center"><a href="https://github.com/conao3/rust-gitq/actions/workflows/ci.yml"><img src="https://github.com/conao3/rust-gitq/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a> <a href="https://github.com/conao3/rust-gitq/stargazers"><img src="https://img.shields.io/github/stars/conao3/rust-gitq?style=flat" alt="GitHub stars"></a></p>
 
