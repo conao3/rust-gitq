@@ -67,9 +67,9 @@
 
             buildInputs = if pkgs.stdenv.hostPlatform.isLinux then linuxBuildInputs else darwinBuildInputs;
 
-            env = lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
-              GIO_EXTRA_MODULES = "${pkgs.glib-networking}/lib/gio/modules";
-            };
+            shellHook = lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+              export GIO_EXTRA_MODULES="${pkgs.glib-networking}/lib/gio/modules''${GIO_EXTRA_MODULES:+:$GIO_EXTRA_MODULES}"
+            '';
           };
 
           treefmt = {
