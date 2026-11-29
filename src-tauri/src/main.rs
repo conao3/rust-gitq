@@ -37,8 +37,9 @@ fn main() {
         .manage(schema)
         .invoke_handler(tauri::generate_handler![graphql])
         .setup(|app| {
-            #[cfg(debug_assertions)]
-            if let Some(window) = app.get_webview_window("main") {
+            if cfg!(debug_assertions)
+                && let Some(window) = app.get_webview_window("main")
+            {
                 window.open_devtools();
             }
             Ok(())
