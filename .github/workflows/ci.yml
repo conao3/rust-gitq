@@ -40,10 +40,8 @@ jobs:
             librsvg2-dev \
             libssl-dev \
             pkg-config
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: stable
-          components: rustfmt, clippy
+      - name: Install the Rust toolchain
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2.9.3
         with:
           workspaces: src-tauri
