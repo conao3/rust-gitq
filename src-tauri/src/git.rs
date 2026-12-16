@@ -1,11 +1,17 @@
-use git2::Repository;
+use git2::{ErrorCode, Oid, Patch, Repository};
+use std::{
+    fmt::Write as _,
+    fs,
+    io::ErrorKind,
+    path::{Component, Path, PathBuf},
+};
 
 pub fn open(path: &str) -> Result<Repository, String> {
-    Repository::open(path).map_err(|e| e.message().to_string())
+    Repository::open(path).map_err(git_error)
 }
 
-pub fn is_git_repo(path: &str) -> bool {
-    std::path::Path::new(path).join(".git").exists()
+fn git_error(error: git2::Error) -> String {
+    error.message().to_owned()
 }
 
 pub struct DirEntry {
@@ -15,89 +21,177 @@ pub struct DirEntry {
 }
 
 pub fn list_directory(path: &str) -> Result<Vec<DirEntry>, String> {
-    let read_dir = std::fs::read_dir(path).map_err(|e| e.to_string())?;
-
-    let mut entries: Vec<DirEntry> = read_dir
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') {
-                return None;
-            }
-            let file_type = entry.file_type().ok()?;
-            if !file_type.is_dir() {
-                return None;
-            }
-            let full_path = entry.path().to_string_lossy().to_string();
-            Some(DirEntry {
-                is_git_repo: is_git_repo(&full_path),
-                name,
-                path: full_path,
-            })
-        })
-        .collect();
-
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(path).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        // Repository roots are currently passed as UTF-8 filesystem paths, not Git path keys.
+        let Some(full_path) = path.to_str() else {
+            continue;
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with('.') || !entry.file_type().map_err(|e| e.to_string())?.is_dir() {
+            continue;
+        }
+        let is_git_repo = (path.join(".git").exists() || path.join("HEAD").is_file())
+            && Repository::open(&path).is_ok();
+        entries.push(DirEntry {
+            name: name.to_owned(),
+            path: full_path.to_owned(),
+            is_git_repo,
+        });
+    }
     entries.sort_by(|a, b| {
         b.is_git_repo
             .cmp(&a.is_git_repo)
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| compare_names(&a.name, &b.name))
     });
-
     Ok(entries)
+}
+
+fn compare_names(a: &str, b: &str) -> std::cmp::Ordering {
+    a.to_lowercase()
+        .cmp(&b.to_lowercase())
+        .then_with(|| a.cmp(b))
 }
 
 pub fn home_path() -> String {
     std::env::var("HOME").unwrap_or_else(|_| "/".to_string())
 }
 
+fn is_unborn(error: &git2::Error) -> bool {
+    error.code() == ErrorCode::UnbornBranch
+}
+
 pub fn current_branch(repo: &Repository) -> Result<String, String> {
-    let head = repo.head().map_err(|e| e.message().to_string())?;
-    Ok(head.shorthand().unwrap_or("HEAD").to_string())
+    match repo.head() {
+        Ok(head) if head.is_branch() => Ok(head.shorthand().unwrap_or("HEAD").to_owned()),
+        Ok(_) => Ok("HEAD".to_owned()),
+        Err(error) if is_unborn(&error) => Ok("HEAD".to_owned()),
+        Err(error) => Err(git_error(error)),
+    }
 }
 
 pub struct BranchInfo {
     pub name: String,
+    pub reference: String,
     pub is_head: bool,
     pub remote: Option<String>,
 }
 
 pub fn branches(repo: &Repository) -> Result<Vec<BranchInfo>, String> {
-    let all = repo.branches(None).map_err(|e| e.message().to_string())?;
-
-    let head_name = current_branch(repo).unwrap_or_default();
-
-    let mut result: Vec<BranchInfo> = all
-        .filter_map(|b| b.ok())
-        .filter_map(|(branch, branch_type)| {
-            let name = branch.name().ok().flatten()?.to_string();
-            let remote = match branch_type {
-                git2::BranchType::Remote => {
-                    let r = name.split('/').next().unwrap_or("").to_string();
-                    Some(r)
+    let mut result = Vec::new();
+    for branch in repo.branches(None).map_err(git_error)? {
+        let (branch, kind) = branch.map_err(git_error)?;
+        let raw = branch.get();
+        // A lossy branch name cannot be resolved by libgit2's UTF-8 ref APIs.
+        let (Ok(reference), Ok(Some(name))) = (raw.name(), branch.name()) else {
+            continue;
+        };
+        let remote = match kind {
+            git2::BranchType::Remote => {
+                if raw.symbolic_target_bytes().is_some() {
+                    continue;
                 }
-                git2::BranchType::Local => None,
-            };
-            Some(BranchInfo {
-                is_head: branch_type == git2::BranchType::Local && name == head_name,
-                name,
-                remote,
-            })
-        })
-        .collect();
-
+                Some(
+                    repo.branch_remote_name(reference)
+                        .ok()
+                        .and_then(|buf| buf.as_str().ok().map(str::to_owned))
+                        .unwrap_or_else(|| name.split('/').next().unwrap_or(name).to_owned()),
+                )
+            }
+            git2::BranchType::Local => None,
+        };
+        result.push(BranchInfo {
+            name: name.to_owned(),
+            reference: reference.to_owned(),
+            is_head: branch.is_head(),
+            remote,
+        });
+    }
     result.sort_by(|a, b| {
         a.remote
             .is_some()
             .cmp(&b.remote.is_some())
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            .then_with(|| compare_names(&a.name, &b.name))
     });
-
     Ok(result)
 }
 
+// Ordinary UTF-8 paths keep their existing IPC spelling. Since Git paths never
+// contain NUL, a NUL prefix can mark escaped raw bytes without aliasing a real name.
+const RAW_PATH_PREFIX: &str = "\0gitq:";
+
+fn path_key(bytes: &[u8]) -> String {
+    if let Ok(path) = std::str::from_utf8(bytes) {
+        return path.to_owned();
+    }
+    let mut key = String::from(RAW_PATH_PREFIX);
+    for byte in bytes {
+        write!(key, "{byte:02x}").expect("writing to a String cannot fail");
+    }
+    key
+}
+
+fn display_path(bytes: &[u8]) -> String {
+    let mut display = String::new();
+    for chunk in bytes.utf8_chunks() {
+        display.push_str(chunk.valid());
+        for byte in chunk.invalid() {
+            write!(display, "\\x{byte:02x}").expect("writing to a String cannot fail");
+        }
+    }
+    display
+}
+
+#[cfg(unix)]
+fn path_from_bytes(bytes: &[u8]) -> Result<PathBuf, String> {
+    use std::os::unix::ffi::OsStrExt;
+    Ok(PathBuf::from(std::ffi::OsStr::from_bytes(bytes)))
+}
+
+#[cfg(not(unix))]
+fn path_from_bytes(bytes: &[u8]) -> Result<PathBuf, String> {
+    std::str::from_utf8(bytes)
+        .map(PathBuf::from)
+        .map_err(|_| "This platform cannot open a non-UTF-8 path".to_owned())
+}
+
+fn repo_relative(key: &str) -> Result<(Vec<u8>, PathBuf), String> {
+    let bytes = if let Some(raw) = key.strip_prefix(RAW_PATH_PREFIX) {
+        if !raw.is_ascii() || !raw.len().is_multiple_of(2) {
+            return Err("Invalid repository path key".to_owned());
+        }
+        (0..raw.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&raw[i..i + 2], 16))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| "Invalid repository path key".to_owned())?
+    } else {
+        key.as_bytes().to_vec()
+    };
+    let path = path_from_bytes(&bytes)?;
+    if bytes.contains(&0)
+        || bytes.split(|b| *b == b'/').any(|component| {
+            component.is_empty()
+                || component == b"."
+                || component == b".."
+                || component.eq_ignore_ascii_case(b".git")
+        })
+        || path.components().any(
+            |part| !matches!(part, Component::Normal(name) if !name.eq_ignore_ascii_case(".git")),
+        )
+    {
+        return Err("Expected a relative repository path outside Git metadata".to_owned());
+    }
+    Ok((bytes, path))
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
 pub enum EntryType {
-    Blob,
     Tree,
+    Blob,
 }
 
 pub struct TreeEntry {
@@ -106,77 +200,229 @@ pub struct TreeEntry {
     pub entry_type: EntryType,
 }
 
+fn joined_path(parent: &[u8], name: &[u8]) -> String {
+    if parent.is_empty() {
+        return path_key(name);
+    }
+    let mut full = parent.to_vec();
+    full.push(b'/');
+    full.extend(name);
+    path_key(&full)
+}
+
+fn sort_tree(entries: &mut [TreeEntry]) {
+    entries.sort_by(|a, b| {
+        a.entry_type
+            .cmp(&b.entry_type)
+            .then_with(|| compare_names(&a.name, &b.name))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+}
+
+fn resolve_tree<'a>(repo: &'a Repository, git_ref: &str) -> Result<Option<git2::Tree<'a>>, String> {
+    let object = if git_ref == "HEAD" {
+        match repo.head() {
+            Ok(head) => head.peel(git2::ObjectType::Any),
+            Err(error) if is_unborn(&error) => return Ok(None),
+            Err(error) => return Err(git_error(error)),
+        }
+    } else {
+        repo.revparse_single(git_ref)
+    };
+    object
+        .and_then(|obj| obj.peel_to_tree())
+        .map(Some)
+        .map_err(git_error)
+}
+
 pub fn tree(
     repo: &Repository,
     path: Option<&str>,
     git_ref: Option<&str>,
 ) -> Result<Vec<TreeEntry>, String> {
-    let reference = match git_ref {
-        Some(r) => repo
-            .revparse_single(r)
-            .map_err(|e| e.message().to_string())?,
-        None => {
-            let head = repo.head().map_err(|e| e.message().to_string())?;
-            head.peel_to_commit()
-                .map_err(|e| e.message().to_string())?
-                .into_object()
-        }
+    let target = path
+        .filter(|p| !p.is_empty())
+        .map(repo_relative)
+        .transpose()?;
+    let Some(root) = resolve_tree(repo, git_ref.unwrap_or("HEAD"))? else {
+        return Ok(Vec::new());
     };
 
-    let commit_tree = reference
-        .peel_to_tree()
-        .map_err(|e| e.message().to_string())?;
-
-    let target_tree = match path {
-        Some(p) if !p.is_empty() => {
-            let entry = commit_tree
-                .get_path(std::path::Path::new(p))
-                .map_err(|e| e.message().to_string())?;
-            repo.find_tree(entry.id())
-                .map_err(|e| e.message().to_string())?
-        }
-        _ => commit_tree,
+    let target_tree = if let Some((_, relative)) = &target {
+        let entry = root.get_path(relative).map_err(git_error)?;
+        repo.find_tree(entry.id()).map_err(git_error)?
+    } else {
+        root
     };
-
-    let mut entries: Vec<TreeEntry> = target_tree
+    let parent = target.as_ref().map_or(&[][..], |(bytes, _)| bytes);
+    let mut entries: Vec<_> = target_tree
         .iter()
         .filter_map(|entry| {
-            let name = entry.name().ok()?.to_string();
             let entry_type = match entry.kind()? {
                 git2::ObjectType::Blob => EntryType::Blob,
                 git2::ObjectType::Tree => EntryType::Tree,
                 _ => return None,
             };
-            let entry_path = match path {
-                Some(p) if !p.is_empty() => format!("{}/{}", p, name),
-                _ => name.clone(),
-            };
+            let name = entry.name_bytes();
             Some(TreeEntry {
-                name,
-                path: entry_path,
+                name: display_path(name),
+                path: joined_path(parent, name),
                 entry_type,
             })
         })
         .collect();
 
-    entries.sort_by(|a, b| {
-        let type_order = |e: &TreeEntry| match e.entry_type {
-            EntryType::Tree => 0,
-            EntryType::Blob => 1,
-        };
-        type_order(a)
-            .cmp(&type_order(b))
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-
+    sort_tree(&mut entries);
     Ok(entries)
 }
 
 pub struct FileContent {
     pub path: String,
+    pub display_path: String,
     pub content: String,
     pub size: usize,
     pub is_binary: bool,
+}
+
+fn file_content(path: &[u8], content: &[u8], is_binary: bool) -> FileContent {
+    FileContent {
+        path: path_key(path),
+        display_path: display_path(path),
+        content: if is_binary {
+            String::new()
+        } else {
+            String::from_utf8_lossy(content).into_owned()
+        },
+        size: content.len(),
+        is_binary,
+    }
+}
+
+fn workdir(repo: &Repository) -> Result<PathBuf, String> {
+    repo.workdir()
+        .ok_or_else(|| "This repository has no working tree".to_owned())?
+        .canonicalize()
+        .map_err(|err| err.to_string())
+}
+
+fn working_path(
+    repo: &Repository,
+    root: &Path,
+    relative: &Path,
+) -> Result<Option<(PathBuf, fs::Metadata)>, String> {
+    let mut path = root.to_owned();
+    for part in relative.components() {
+        path.push(part);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_symlink() => {
+                return Err("Previewing working-tree symlinks is not supported".to_owned());
+            }
+            Ok(_) => {}
+            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                return Ok(None);
+            }
+            Err(err) => return Err(err.to_string()),
+        }
+    }
+    let path = path.canonicalize().map_err(|err| err.to_string())?;
+    if !path.starts_with(root)
+        || [repo.path(), repo.commondir()].iter().any(|admin| {
+            admin
+                .canonicalize()
+                .is_ok_and(|admin| path.starts_with(admin))
+        })
+    {
+        return Err("Path is outside the working tree or inside Git metadata".to_owned());
+    }
+    let metadata = path.symlink_metadata().map_err(|err| err.to_string())?;
+    Ok(Some((path, metadata)))
+}
+
+pub fn working_tree(repo: &Repository, subpath: Option<&str>) -> Result<Vec<TreeEntry>, String> {
+    let root = workdir(repo)?;
+    let target = subpath
+        .filter(|p| !p.is_empty())
+        .map(repo_relative)
+        .transpose()?;
+    let (parent, relative) = target
+        .as_ref()
+        .map_or((&[][..], Path::new("")), |(bytes, path)| {
+            (bytes.as_slice(), path.as_path())
+        });
+    let Some((dir, metadata)) = working_path(repo, &root, relative)? else {
+        return Err("Working-tree directory no longer exists".to_owned());
+    };
+    if !metadata.is_dir() {
+        return Err("Expected a working-tree directory".to_owned());
+    }
+
+    let admin_paths = [repo.path(), repo.commondir()].map(|p| p.canonicalize().ok());
+    let mut entries = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|err| err.to_string())? {
+        let entry = entry.map_err(|err| err.to_string())?;
+        let name = entry.file_name();
+        let name = name.as_encoded_bytes();
+        if name.eq_ignore_ascii_case(b".git")
+            || admin_paths
+                .iter()
+                .flatten()
+                .any(|path| *path == entry.path())
+        {
+            continue;
+        }
+        let file_type = entry.file_type().map_err(|err| err.to_string())?;
+        let entry_type = if file_type.is_dir() {
+            EntryType::Tree
+        } else if file_type.is_file() {
+            EntryType::Blob
+        } else {
+            continue;
+        };
+        entries.push(TreeEntry {
+            name: display_path(name),
+            path: joined_path(parent, name),
+            entry_type,
+        });
+    }
+    sort_tree(&mut entries);
+    Ok(entries)
+}
+
+pub fn working_file(repo: &Repository, path: &str) -> Result<Option<FileContent>, String> {
+    let (bytes, relative) = repo_relative(path)?;
+    let root = workdir(repo)?;
+    let Some((file, metadata)) = working_path(repo, &root, &relative)? else {
+        return Ok(None);
+    };
+    if metadata.is_dir() {
+        return Ok(None);
+    }
+    if !metadata.is_file() {
+        return Err("Expected a regular working-tree file".to_owned());
+    }
+    let content = fs::read(file).map_err(|err| err.to_string())?;
+    Ok(Some(file_content(&bytes, &content, content.contains(&0))))
+}
+
+pub fn file(
+    repo: &Repository,
+    path: &str,
+    git_ref: Option<&str>,
+) -> Result<Option<FileContent>, String> {
+    let (bytes, relative) = repo_relative(path)?;
+    let Some(tree) = resolve_tree(repo, git_ref.unwrap_or("HEAD"))? else {
+        return Ok(None);
+    };
+    let entry = match tree.get_path(&relative) {
+        Ok(entry) => entry,
+        Err(error) if error.code() == ErrorCode::NotFound => return Ok(None),
+        Err(error) => return Err(git_error(error)),
+    };
+    if entry.kind() != Some(git2::ObjectType::Blob) {
+        return Ok(None);
+    }
+    let blob = repo.find_blob(entry.id()).map_err(git_error)?;
+    Ok(Some(file_content(&bytes, blob.content(), blob.is_binary())))
 }
 
 #[derive(Copy, Clone)]
@@ -189,6 +435,9 @@ pub enum DiffStatus {
 
 pub struct DiffFileEntry {
     pub path: String,
+    pub display_path: String,
+    pub old_path: Option<String>,
+    pub old_display_path: Option<String>,
     pub status: DiffStatus,
     pub additions: usize,
     pub deletions: usize,
@@ -217,342 +466,142 @@ pub struct FileDiffInfo {
     pub hunks: Vec<DiffHunkInfo>,
 }
 
-pub fn merge_base(repo: &Repository, ref1: &str, ref2: &str) -> Result<String, String> {
-    let oid1 = repo
-        .revparse_single(ref1)
-        .map_err(|e| e.message().to_string())?
-        .id();
-    let oid2 = repo
-        .revparse_single(ref2)
-        .map_err(|e| e.message().to_string())?
-        .id();
-    let base = repo
-        .merge_base(oid1, oid2)
-        .map_err(|e| e.message().to_string())?;
-    Ok(base.to_string())
+fn resolve_commit(repo: &Repository, git_ref: &str) -> Result<Oid, String> {
+    repo.revparse_single(git_ref)
+        .and_then(|obj| obj.peel_to_commit())
+        .map(|commit| commit.id())
+        .map_err(git_error)
 }
 
-fn resolve_tree<'a>(repo: &'a Repository, git_ref: &str) -> Result<git2::Tree<'a>, String> {
-    repo.revparse_single(git_ref)
-        .map_err(|e| e.message().to_string())?
-        .peel_to_tree()
-        .map_err(|e| e.message().to_string())
+pub fn merge_base(repo: &Repository, ref1: &str, ref2: &str) -> Result<String, String> {
+    repo.merge_base(resolve_commit(repo, ref1)?, resolve_commit(repo, ref2)?)
+        .map(|oid| oid.to_string())
+        .map_err(git_error)
 }
 
 fn delta_to_status(delta: git2::Delta) -> DiffStatus {
     match delta {
-        git2::Delta::Added => DiffStatus::Added,
+        git2::Delta::Added | git2::Delta::Untracked => DiffStatus::Added,
         git2::Delta::Deleted => DiffStatus::Deleted,
         git2::Delta::Renamed => DiffStatus::Renamed,
         _ => DiffStatus::Modified,
     }
 }
 
-pub fn compare_branches(
+fn changed_path<'a>(delta: &git2::DiffDelta<'a>) -> Option<&'a [u8]> {
+    if delta.status() == git2::Delta::Deleted {
+        delta.old_file().path_bytes()
+    } else {
+        delta
+            .new_file()
+            .path_bytes()
+            .or_else(|| delta.old_file().path_bytes())
+    }
+}
+
+fn diff_between<'a>(
+    repo: &'a Repository,
+    base: Option<&str>,
+    head: &str,
+    ignore_whitespace: bool,
+) -> Result<git2::Diff<'a>, String> {
+    if base == Some("__working__") {
+        return Err("The base must be a Git ref or the empty tree".to_owned());
+    }
+    let base_tree = base
+        .map(|reference| resolve_tree(repo, reference))
+        .transpose()?
+        .flatten();
+    let mut opts = git2::DiffOptions::new();
+    opts.ignore_whitespace(ignore_whitespace)
+        .include_typechange(true);
+    let mut diff = if head == "__working__" {
+        repo.diff_tree_to_workdir_with_index(base_tree.as_ref(), Some(&mut opts))
+    } else {
+        let head_tree = resolve_tree(repo, head)?;
+        repo.diff_tree_to_tree(base_tree.as_ref(), head_tree.as_ref(), Some(&mut opts))
+    }
+    .map_err(git_error)?;
+    diff.find_similar(Some(git2::DiffFindOptions::new().renames(true)))
+        .map_err(git_error)?;
+    Ok(diff)
+}
+
+pub fn compare(
     repo: &Repository,
-    base_ref: &str,
-    head_ref: &str,
+    base: Option<&str>,
+    head: &str,
     ignore_whitespace: bool,
 ) -> Result<Vec<DiffFileEntry>, String> {
-    let base_tree = resolve_tree(repo, base_ref)?;
-    let head_tree = resolve_tree(repo, head_ref)?;
-
-    let mut opts = git2::DiffOptions::new();
-    opts.ignore_whitespace(ignore_whitespace);
-    let diff = repo
-        .diff_tree_to_tree(Some(&base_tree), Some(&head_tree), Some(&mut opts))
-        .map_err(|e| e.message().to_string())?;
-
-    let mut entries: Vec<DiffFileEntry> = diff
-        .deltas()
-        .map(|delta| {
-            let path = delta
-                .new_file()
-                .path()
-                .or_else(|| delta.old_file().path())
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default();
-            DiffFileEntry {
-                path,
+    let diff = diff_between(repo, base, head, ignore_whitespace)?;
+    diff.deltas()
+        .enumerate()
+        .map(|(index, delta)| {
+            let path = changed_path(&delta).ok_or_else(|| "Change has no file path".to_owned())?;
+            let old = delta.old_file().path_bytes().filter(|old| *old != path);
+            let (_, additions, deletions) =
+                match Patch::from_diff(&diff, index).map_err(git_error)? {
+                    Some(patch) => patch.line_stats().map_err(git_error)?,
+                    None => (0, 0, 0),
+                };
+            Ok(DiffFileEntry {
+                path: path_key(path),
+                display_path: display_path(path),
+                old_path: old.map(path_key),
+                old_display_path: old.map(display_path),
                 status: delta_to_status(delta.status()),
-                additions: 0,
-                deletions: 0,
-            }
+                additions,
+                deletions,
+            })
         })
-        .collect();
-
-    let stats = diff.stats().map_err(|e| e.message().to_string())?;
-    let _ = stats;
-
-    diff.foreach(
-        &mut |_delta, _| true,
-        None,
-        None,
-        Some(&mut |delta, _hunk, line| {
-            let path = delta
-                .new_file()
-                .path()
-                .or_else(|| delta.old_file().path())
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default();
-            if let Some(entry) = entries.iter_mut().rfind(|e| e.path == path) {
-                match line.origin() {
-                    '+' => entry.additions += 1,
-                    '-' => entry.deletions += 1,
-                    _ => {}
-                }
-            }
-            true
-        }),
-    )
-    .map_err(|e| e.message().to_string())?;
-
-    Ok(entries)
+        .collect()
 }
 
 pub fn diff_file(
     repo: &Repository,
-    base_ref: &str,
-    head_ref: &str,
+    base: Option<&str>,
+    head: &str,
     path: &str,
     ignore_whitespace: bool,
 ) -> Result<FileDiffInfo, String> {
-    let base_tree = resolve_tree(repo, base_ref)?;
-    let head_tree = resolve_tree(repo, head_ref)?;
-
-    let mut opts = git2::DiffOptions::new();
-    opts.pathspec(path);
-    opts.ignore_whitespace(ignore_whitespace);
-    let diff = repo
-        .diff_tree_to_tree(Some(&base_tree), Some(&head_tree), Some(&mut opts))
-        .map_err(|e| e.message().to_string())?;
-
-    let hunks = std::cell::RefCell::new(Vec::<DiffHunkInfo>::new());
-    let is_binary = std::cell::Cell::new(false);
-    let status = std::cell::Cell::new(DiffStatus::Modified);
-
-    diff.foreach(
-        &mut |delta, _| {
-            is_binary.set(delta.new_file().is_binary() || delta.old_file().is_binary());
-            status.set(delta_to_status(delta.status()));
-            true
-        },
-        Some(&mut |_, _| true),
-        Some(&mut |_, hunk| {
-            hunks.borrow_mut().push(DiffHunkInfo {
-                header: String::from_utf8_lossy(hunk.header()).trim().to_string(),
-                old_start: hunk.old_start(),
-                old_lines: hunk.old_lines(),
-                new_start: hunk.new_start(),
-                new_lines: hunk.new_lines(),
-                lines: Vec::new(),
-            });
-            true
-        }),
-        Some(&mut |_, _, line| {
-            if let Some(current_hunk) = hunks.borrow_mut().last_mut() {
-                current_hunk.lines.push(DiffLineInfo {
-                    origin: line.origin(),
-                    old_lineno: line.old_lineno(),
-                    new_lineno: line.new_lineno(),
-                    content: String::from_utf8_lossy(line.content()).to_string(),
-                });
-            }
-            true
-        }),
-    )
-    .map_err(|e| e.message().to_string())?;
-
-    Ok(FileDiffInfo {
-        path: path.to_string(),
-        status: status.get(),
-        is_binary: is_binary.get(),
-        hunks: hunks.into_inner(),
-    })
-}
-
-pub fn working_tree(repo_path: &str, subpath: Option<&str>) -> Result<Vec<TreeEntry>, String> {
-    let base = std::path::Path::new(repo_path);
-    let dir = match subpath {
-        Some(p) if !p.is_empty() => base.join(p),
-        _ => base.to_path_buf(),
-    };
-
-    let read_dir = std::fs::read_dir(&dir).map_err(|e| e.to_string())?;
-
-    let mut entries: Vec<TreeEntry> = read_dir
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with('.') {
-                return None;
-            }
-            let file_type = entry.file_type().ok()?;
-            let entry_type = if file_type.is_dir() {
-                EntryType::Tree
-            } else if file_type.is_file() {
-                EntryType::Blob
-            } else {
-                return None;
-            };
-            let entry_path = match subpath {
-                Some(p) if !p.is_empty() => format!("{}/{}", p, name),
-                _ => name.clone(),
-            };
-            Some(TreeEntry {
-                name,
-                path: entry_path,
-                entry_type,
-            })
-        })
-        .collect();
-
-    entries.sort_by(|a, b| {
-        let type_order = |e: &TreeEntry| match e.entry_type {
-            EntryType::Tree => 0,
-            EntryType::Blob => 1,
-        };
-        type_order(a)
-            .cmp(&type_order(b))
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-
-    Ok(entries)
-}
-
-pub fn working_file(repo_path: &str, path: &str) -> Result<FileContent, String> {
-    let full_path = std::path::Path::new(repo_path).join(path);
-    let metadata = std::fs::metadata(&full_path).map_err(|e| e.to_string())?;
-    let size = metadata.len() as usize;
-    let bytes = std::fs::read(&full_path).map_err(|e| e.to_string())?;
-    let is_binary = bytes.contains(&0);
-    let content = if is_binary {
-        String::new()
-    } else {
-        String::from_utf8_lossy(&bytes).to_string()
-    };
-
-    Ok(FileContent {
-        path: path.to_string(),
-        content,
-        size,
-        is_binary,
-    })
-}
-
-pub fn compare_with_working(
-    repo: &Repository,
-    base_ref: &str,
-    ignore_whitespace: bool,
-) -> Result<Vec<DiffFileEntry>, String> {
-    let base_tree = resolve_tree(repo, base_ref)?;
-
-    let mut opts = git2::DiffOptions::new();
-    opts.ignore_whitespace(ignore_whitespace);
-    let diff = repo
-        .diff_tree_to_workdir_with_index(Some(&base_tree), Some(&mut opts))
-        .map_err(|e| e.message().to_string())?;
-
-    let mut entries: Vec<DiffFileEntry> = diff
+    let (path, _) = repo_relative(path)?;
+    let diff = diff_between(repo, base, head, ignore_whitespace)?;
+    let (index, delta) = diff
         .deltas()
-        .map(|delta| {
-            let path = delta
-                .new_file()
-                .path()
-                .or_else(|| delta.old_file().path())
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default();
-            DiffFileEntry {
-                path,
-                status: delta_to_status(delta.status()),
-                additions: 0,
-                deletions: 0,
+        .enumerate()
+        .find(|(_, delta)| changed_path(delta) == Some(&path))
+        .ok_or_else(|| "File is not changed in this comparison".to_owned())?;
+    let patch = Patch::from_diff(&diff, index).map_err(git_error)?;
+    let is_binary = delta.old_file().is_binary() || delta.new_file().is_binary();
+    let mut hunks = Vec::new();
+    if let Some(patch) = patch {
+        for index in 0..patch.num_hunks() {
+            let (hunk, len) = patch.hunk(index).map_err(git_error)?;
+            let mut lines = Vec::with_capacity(len);
+            for line in 0..len {
+                let line = patch.line_in_hunk(index, line).map_err(git_error)?;
+                lines.push(DiffLineInfo {
+                    origin: line.origin(),
+                    old_lineno: line.old_lineno(),
+                    new_lineno: line.new_lineno(),
+                    content: String::from_utf8_lossy(line.content()).into_owned(),
+                });
             }
-        })
-        .collect();
-
-    diff.foreach(
-        &mut |_delta, _| true,
-        None,
-        None,
-        Some(&mut |delta, _hunk, line| {
-            let path = delta
-                .new_file()
-                .path()
-                .or_else(|| delta.old_file().path())
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default();
-            if let Some(entry) = entries.iter_mut().rfind(|e| e.path == path) {
-                match line.origin() {
-                    '+' => entry.additions += 1,
-                    '-' => entry.deletions += 1,
-                    _ => {}
-                }
-            }
-            true
-        }),
-    )
-    .map_err(|e| e.message().to_string())?;
-
-    Ok(entries)
-}
-
-pub fn diff_file_with_working(
-    repo: &Repository,
-    base_ref: &str,
-    path: &str,
-    ignore_whitespace: bool,
-) -> Result<FileDiffInfo, String> {
-    let base_tree = resolve_tree(repo, base_ref)?;
-
-    let mut opts = git2::DiffOptions::new();
-    opts.pathspec(path);
-    opts.ignore_whitespace(ignore_whitespace);
-    let diff = repo
-        .diff_tree_to_workdir_with_index(Some(&base_tree), Some(&mut opts))
-        .map_err(|e| e.message().to_string())?;
-
-    let hunks = std::cell::RefCell::new(Vec::<DiffHunkInfo>::new());
-    let is_binary = std::cell::Cell::new(false);
-    let status = std::cell::Cell::new(DiffStatus::Modified);
-
-    diff.foreach(
-        &mut |delta, _| {
-            is_binary.set(delta.new_file().is_binary() || delta.old_file().is_binary());
-            status.set(delta_to_status(delta.status()));
-            true
-        },
-        Some(&mut |_, _| true),
-        Some(&mut |_, hunk| {
-            hunks.borrow_mut().push(DiffHunkInfo {
-                header: String::from_utf8_lossy(hunk.header()).trim().to_string(),
+            hunks.push(DiffHunkInfo {
+                header: String::from_utf8_lossy(hunk.header()).trim_end().to_owned(),
                 old_start: hunk.old_start(),
                 old_lines: hunk.old_lines(),
                 new_start: hunk.new_start(),
                 new_lines: hunk.new_lines(),
-                lines: Vec::new(),
+                lines,
             });
-            true
-        }),
-        Some(&mut |_, _, line| {
-            if let Some(current_hunk) = hunks.borrow_mut().last_mut() {
-                current_hunk.lines.push(DiffLineInfo {
-                    origin: line.origin(),
-                    old_lineno: line.old_lineno(),
-                    new_lineno: line.new_lineno(),
-                    content: String::from_utf8_lossy(line.content()).to_string(),
-                });
-            }
-            true
-        }),
-    )
-    .map_err(|e| e.message().to_string())?;
-
+        }
+    }
     Ok(FileDiffInfo {
-        path: path.to_string(),
-        status: status.get(),
-        is_binary: is_binary.get(),
-        hunks: hunks.into_inner(),
+        path: path_key(&path),
+        status: delta_to_status(delta.status()),
+        is_binary,
+        hunks,
     })
 }
 
@@ -586,134 +635,76 @@ pub fn commit_log(
     skip: usize,
     limit: usize,
 ) -> Result<Vec<CommitInfo>, String> {
-    let mut revwalk = repo.revwalk().map_err(|e| e.message().to_string())?;
+    let mut revwalk = repo.revwalk().map_err(git_error)?;
     revwalk
         .set_sorting(git2::Sort::TOPOLOGICAL | git2::Sort::TIME)
-        .map_err(|e| e.message().to_string())?;
-
-    match git_ref {
-        Some(r) => {
-            let oid = repo
-                .revparse_single(r)
-                .map_err(|e| e.message().to_string())?
-                .id();
-            revwalk.push(oid).map_err(|e| e.message().to_string())?;
-        }
-        None => {
-            revwalk.push_head().map_err(|e| e.message().to_string())?;
+        .map_err(git_error)?;
+    if let Some(r) = git_ref.filter(|r| *r != "HEAD") {
+        revwalk.push(resolve_commit(repo, r)?).map_err(git_error)?;
+    } else {
+        match repo.head() {
+            Ok(head) => revwalk
+                .push(head.peel_to_commit().map_err(git_error)?.id())
+                .map_err(git_error)?,
+            Err(error) if is_unborn(&error) => return Ok(Vec::new()),
+            Err(error) => return Err(git_error(error)),
         }
     }
 
-    revwalk
-        .skip(skip)
-        .take(limit)
-        .map(|oid_result| {
-            let oid = oid_result.map_err(|e| e.message().to_string())?;
-            let commit = repo.find_commit(oid).map_err(|e| e.message().to_string())?;
-            Ok(CommitInfo {
-                oid: oid.to_string(),
-                short_id: oid.to_string()[..7].to_string(),
-                message: commit.summary().ok().flatten().unwrap_or("").to_string(),
-                author_name: commit.author().name().unwrap_or("").to_string(),
-                author_email: commit.author().email().unwrap_or("").to_string(),
-                author_time: commit.author().when().seconds(),
-                parent_ids: commit.parent_ids().map(|id| id.to_string()).collect(),
-            })
-        })
-        .collect()
+    let mut commits = Vec::new();
+    for (index, oid) in revwalk.enumerate() {
+        let oid = oid.map_err(git_error)?;
+        if index < skip {
+            continue;
+        }
+        let commit = repo.find_commit(oid).map_err(git_error)?;
+        let oid = oid.to_string();
+        let author = commit.author();
+        commits.push(CommitInfo {
+            short_id: oid[..7].to_owned(),
+            oid,
+            message: String::from_utf8_lossy(commit.summary_bytes().unwrap_or_default())
+                .into_owned(),
+            author_name: String::from_utf8_lossy(author.name_bytes()).into_owned(),
+            author_email: String::from_utf8_lossy(author.email_bytes()).into_owned(),
+            author_time: author.when().seconds(),
+            parent_ids: commit.parent_ids().map(|id| id.to_string()).collect(),
+        });
+        if commits.len() == limit {
+            break;
+        }
+    }
+    Ok(commits)
 }
 
 pub fn decorations(repo: &Repository) -> Result<Vec<Decoration>, String> {
     let mut result = Vec::new();
-
-    let head_oid = repo.head().ok().and_then(|h| h.target());
-
-    for reference in repo.references().map_err(|e| e.message().to_string())? {
-        let reference = match reference {
-            Ok(r) => r,
-            Err(_) => continue,
-        };
-        let name = match reference.name().ok() {
-            Some(n) => n.to_string(),
-            None => continue,
-        };
-        let oid = match reference.peel_to_commit() {
-            Ok(c) => c.id().to_string(),
-            Err(_) => continue,
-        };
-
+    for reference in repo.references().map_err(git_error)? {
+        let reference = reference.map_err(git_error)?;
+        let name = String::from_utf8_lossy(reference.name_bytes());
         let (kind, display_name) = if let Some(rest) = name.strip_prefix("refs/heads/") {
-            (DecorKind::LocalBranch, rest.to_string())
+            (DecorKind::LocalBranch, rest)
         } else if let Some(rest) = name.strip_prefix("refs/remotes/") {
-            (DecorKind::RemoteBranch, rest.to_string())
+            (DecorKind::RemoteBranch, rest)
         } else if let Some(rest) = name.strip_prefix("refs/tags/") {
-            (DecorKind::Tag, rest.to_string())
+            (DecorKind::Tag, rest)
         } else {
             continue;
         };
-
-        result.push(Decoration {
-            oid: oid.clone(),
-            name: display_name,
-            kind,
-        });
-
-        if let Some(head) = head_oid
-            && kind as u8 == DecorKind::LocalBranch as u8
-            && oid == head.to_string()
-            && let Ok(h) = repo.head()
-            && h.shorthand()
-                .map(|s| s == result.last().unwrap().name)
-                .unwrap_or(false)
-        {
+        if let Ok(commit) = reference.peel_to_commit() {
             result.push(Decoration {
-                oid,
-                name: "HEAD".to_string(),
-                kind: DecorKind::Head,
+                oid: commit.id().to_string(),
+                name: display_name.to_owned(),
+                kind,
             });
         }
     }
-
+    if let Ok(head) = repo.head().and_then(|h| h.peel_to_commit()) {
+        result.push(Decoration {
+            oid: head.id().to_string(),
+            name: "HEAD".to_owned(),
+            kind: DecorKind::Head,
+        });
+    }
     Ok(result)
-}
-
-pub fn file(repo: &Repository, path: &str, git_ref: Option<&str>) -> Result<FileContent, String> {
-    let reference = match git_ref {
-        Some(r) => repo
-            .revparse_single(r)
-            .map_err(|e| e.message().to_string())?,
-        None => {
-            let head = repo.head().map_err(|e| e.message().to_string())?;
-            head.peel_to_commit()
-                .map_err(|e| e.message().to_string())?
-                .into_object()
-        }
-    };
-
-    let tree = reference
-        .peel_to_tree()
-        .map_err(|e| e.message().to_string())?;
-
-    let entry = tree
-        .get_path(std::path::Path::new(path))
-        .map_err(|e| e.message().to_string())?;
-
-    let blob = repo
-        .find_blob(entry.id())
-        .map_err(|e| e.message().to_string())?;
-
-    let is_binary = blob.is_binary();
-    let size = blob.size();
-    let content = if is_binary {
-        String::new()
-    } else {
-        String::from_utf8_lossy(blob.content()).to_string()
-    };
-
-    Ok(FileContent {
-        path: path.to_string(),
-        content,
-        size,
-        is_binary,
-    })
 }

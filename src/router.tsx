@@ -1,3 +1,7 @@
+import { useQuery } from "@tanstack/react-query";
+import { repositoryQuery } from "./graphql";
+import { QueryState } from "./components/QueryState";
+import type { Branch } from "./components/BranchSelect";
 import {
   createRouter,
   createRootRoute,
@@ -34,7 +38,7 @@ const repoRoute = createRoute({
   getParentRoute: () => rootRoute,
   path: "/repo",
   validateSearch: (search: Record<string, unknown>): RepoSearch => ({
-    repo: search.repo as string,
+    repo: typeof search.repo === "string" ? search.repo : "",
     ref: typeof search.ref === "string" ? search.ref : undefined,
   }),
 });
@@ -82,10 +86,42 @@ function IndexPage() {
   );
 }
 
+type RepositoryInfo = {
+  currentBranch: string;
+  hasWorkingTree: boolean;
+  branches: Branch[];
+};
+
+function useRepository(repo: string) {
+  return useQuery({
+    queryKey: ["repository", repo],
+    queryFn: () =>
+      repositoryQuery<RepositoryInfo>(
+        repo,
+        `query Repository($repo: String!) {
+          repository(path: $repo) {
+            currentBranch
+            hasWorkingTree
+            branches { name reference isHead remote }
+          }
+        }`,
+      ),
+    enabled: !!repo,
+  });
+}
+
 function RepoLayout() {
   const { repo, ref } = repoRoute.useSearch();
   const navigate = useNavigate();
   const location = useLocation();
+  const { data, error } = useRepository(repo);
+  const goBack = () => {
+    const browserPath = repo.split("/").slice(0, -1).join("/") || "/";
+    void navigate({
+      to: "/",
+      search: { path: repo ? browserPath : undefined },
+    });
+  };
 
   const viewMode: ViewMode = location.pathname.endsWith("/history")
     ? "history"
@@ -93,11 +129,29 @@ function RepoLayout() {
       ? "compare"
       : "browse";
 
+  if (!repo || error || !data) {
+    return (
+      <div className="flex h-screen flex-col bg-neutral-900 text-neutral-200">
+        <button type="button" className="self-start px-4 py-2" onClick={goBack}>
+          &larr; Back
+        </button>
+        <QueryState
+          error={error ?? (!repo ? new Error("No repository selected") : null)}
+        >
+          Opening repository…
+        </QueryState>
+      </div>
+    );
+  }
+
   return (
     <div className="flex h-screen flex-col bg-neutral-900 text-neutral-200">
       <Header
         key={repo}
         repoPath={repo}
+        branches={data.branches}
+        currentBranch={data.currentBranch}
+        hasWorkingTree={data.hasWorkingTree}
         currentRef={ref ?? null}
         viewMode={viewMode}
         onBranchChange={(newRef) => {
@@ -124,18 +178,23 @@ function RepoLayout() {
             });
           }
         }}
-        onChangeRepo={() => {
-          const browserPath = repo.split("/").slice(0, -1).join("/") || "/";
-          void navigate({ to: "/", search: { path: browserPath } });
-        }}
+        onChangeRepo={goBack}
         onViewModeChange={(mode) => {
           if (mode === "compare") {
             void navigate({
               to: "/repo/compare",
-              search: { repo, ref, base: ref, head: "__working__" },
+              search: {
+                repo,
+                ref,
+                base: ref === "__working__" ? "HEAD" : (ref ?? "HEAD"),
+                head: data.hasWorkingTree ? "__working__" : undefined,
+              },
             });
           } else if (mode === "history") {
-            void navigate({ to: "/repo/history", search: { repo, ref } });
+            void navigate({
+              to: "/repo/history",
+              search: { repo, ref: ref === "__working__" ? undefined : ref },
+            });
           } else {
             void navigate({
               to: "/repo/browse",
@@ -157,6 +216,8 @@ function BrowsePage() {
   return (
     <div className="flex min-h-0 flex-1">
       <FileTree
+        key={JSON.stringify([repo, ref])}
+        repo={repo}
         currentRef={ref ?? null}
         selectedFile={file ?? null}
         onSelectFile={(path) => {
@@ -166,24 +227,42 @@ function BrowsePage() {
           });
         }}
       />
-      <FileViewer filePath={file ?? null} currentRef={ref ?? null} />
+      <FileViewer
+        repo={repo}
+        filePath={file ?? null}
+        currentRef={ref ?? null}
+      />
     </div>
   );
 }
 
 function HistoryPage() {
-  const { ref } = repoRoute.useSearch();
-  return <CommitHistory key={ref} currentRef={ref ?? null} />;
+  const { repo, ref } = repoRoute.useSearch();
+  const historyRef = ref === "__working__" ? null : (ref ?? null);
+  return (
+    <CommitHistory
+      key={JSON.stringify([repo, historyRef])}
+      repo={repo}
+      currentRef={historyRef}
+    />
+  );
 }
 
 function ComparePage() {
   const { repo, ref } = repoRoute.useSearch();
   const { base, head } = compareRoute.useSearch();
   const navigate = useNavigate();
+  const { data } = useRepository(repo);
+  const effectiveBase =
+    base ?? (ref === "__working__" ? "HEAD" : (ref ?? "HEAD"));
 
   return (
     <BranchCompare
-      compareBase={base ?? null}
+      key={JSON.stringify([repo, effectiveBase, head])}
+      repo={repo}
+      branches={data?.branches ?? []}
+      hasWorkingTree={data?.hasWorkingTree ?? false}
+      compareBase={effectiveBase}
       compareHead={head ?? null}
       onBaseChange={(newBase) => {
         void navigate({

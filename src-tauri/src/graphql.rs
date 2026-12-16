@@ -4,6 +4,8 @@ use async_graphql::{
 use std::collections::HashMap;
 use std::sync::RwLock;
 
+const MAX_LOG_PAGE: i32 = 200;
+
 use crate::git;
 
 pub type GitqSchema = Schema<QueryRoot, EmptyMutation, EmptySubscription>;
@@ -33,10 +35,22 @@ impl QueryRoot {
             .collect())
     }
 
-    async fn repository(&self, ctx: &Context<'_>) -> Option<RepositoryObject> {
-        let state = ctx.data::<AppState>().ok()?;
-        let path = state.repo_path.read().ok()?.clone()?;
-        Some(RepositoryObject { path })
+    async fn repository(
+        &self,
+        ctx: &Context<'_>,
+        path: Option<String>,
+    ) -> async_graphql::Result<Option<RepositoryObject>> {
+        if let Some(path) = path {
+            git::open(&path)?;
+            return Ok(Some(RepositoryObject { path }));
+        }
+        let state = ctx.data::<AppState>()?;
+        let path = state
+            .repo_path
+            .read()
+            .map_err(|_| "Repository state is unavailable")?
+            .clone();
+        Ok(path.map(|path| RepositoryObject { path }))
     }
 
     async fn open_repository(
@@ -49,7 +63,7 @@ impl QueryRoot {
         *state
             .repo_path
             .write()
-            .map_err(|e| async_graphql::Error::new(e.to_string()))? = Some(path.clone());
+            .map_err(|_| "Repository state is unavailable")? = Some(path.clone());
         Ok(RepositoryObject { path })
     }
 }
@@ -64,6 +78,10 @@ impl RepositoryObject {
         &self.path
     }
 
+    async fn has_working_tree(&self) -> async_graphql::Result<bool> {
+        Ok(git::open(&self.path)?.workdir().is_some())
+    }
+
     async fn current_branch(&self) -> async_graphql::Result<String> {
         let repo = git::open(&self.path)?;
         Ok(git::current_branch(&repo)?)
@@ -75,6 +93,7 @@ impl RepositoryObject {
             .into_iter()
             .map(|b| Branch {
                 name: b.name,
+                reference: b.reference,
                 is_head: b.is_head,
                 remote: b.remote,
             })
@@ -86,10 +105,10 @@ impl RepositoryObject {
         path: Option<String>,
         r#ref: Option<String>,
     ) -> async_graphql::Result<Vec<TreeEntry>> {
+        let repo = git::open(&self.path)?;
         let entries = if r#ref.as_deref() == Some(WORKING_SENTINEL) {
-            git::working_tree(&self.path, path.as_deref())?
+            git::working_tree(&repo, path.as_deref())?
         } else {
-            let repo = git::open(&self.path)?;
             git::tree(&repo, path.as_deref(), r#ref.as_deref())?
         };
         Ok(entries
@@ -110,21 +129,19 @@ impl RepositoryObject {
         path: String,
         r#ref: Option<String>,
     ) -> async_graphql::Result<Option<FileContent>> {
+        let repo = git::open(&self.path)?;
         let result = if r#ref.as_deref() == Some(WORKING_SENTINEL) {
-            git::working_file(&self.path, &path)
+            git::working_file(&repo, &path)?
         } else {
-            let repo = git::open(&self.path)?;
-            git::file(&repo, &path, r#ref.as_deref())
+            git::file(&repo, &path, r#ref.as_deref())?
         };
-        match result {
-            Ok(f) => Ok(Some(FileContent {
-                path: f.path,
-                content: f.content,
-                size: f.size as i32,
-                is_binary: f.is_binary,
-            })),
-            Err(_) => Ok(None),
-        }
+        Ok(result.map(|f| FileContent {
+            path: f.path,
+            display_path: f.display_path,
+            content: f.content,
+            size: i32::try_from(f.size).unwrap_or(i32::MAX),
+            is_binary: f.is_binary,
+        }))
     }
 
     async fn merge_base(&self, ref1: String, ref2: String) -> async_graphql::Result<String> {
@@ -139,8 +156,16 @@ impl RepositoryObject {
         limit: Option<i32>,
     ) -> async_graphql::Result<CommitLog> {
         let repo = git::open(&self.path)?;
-        let s = skip.unwrap_or(0) as usize;
-        let l = limit.unwrap_or(50) as usize;
+        let skip = skip.unwrap_or(0);
+        let limit = limit.unwrap_or(50);
+        if skip < 0 {
+            return Err("Log skip must not be negative".into());
+        }
+        if !(1..=MAX_LOG_PAGE).contains(&limit) {
+            return Err(format!("Log limit must be between 1 and {MAX_LOG_PAGE}").into());
+        }
+        let s = skip as usize;
+        let l = limit as usize;
         let commits_raw = git::commit_log(&repo, r#ref.as_deref(), s, l + 1)?;
         let all_decorations = git::decorations(&repo)?;
 
@@ -181,50 +206,46 @@ impl RepositoryObject {
 
     async fn diff(
         &self,
-        base: String,
+        base: Option<String>,
         head: String,
         ignore_whitespace: Option<bool>,
     ) -> async_graphql::Result<Vec<DiffEntry>> {
         let repo = git::open(&self.path)?;
-        let files = if head == WORKING_SENTINEL {
-            git::compare_with_working(&repo, &base, ignore_whitespace.unwrap_or(false))?
-        } else if base == WORKING_SENTINEL {
-            return Err("base cannot be __working__".into());
-        } else {
-            git::compare_branches(&repo, &base, &head, ignore_whitespace.unwrap_or(false))?
-        };
+        let files = git::compare(
+            &repo,
+            base.as_deref(),
+            &head,
+            ignore_whitespace.unwrap_or(false),
+        )?;
         Ok(files
             .into_iter()
             .map(|e| DiffEntry {
                 path: e.path,
+                display_path: e.display_path,
+                old_path: e.old_path,
+                old_display_path: e.old_display_path,
                 status: diff_status(e.status),
-                additions: e.additions as i32,
-                deletions: e.deletions as i32,
+                additions: i32::try_from(e.additions).unwrap_or(i32::MAX),
+                deletions: i32::try_from(e.deletions).unwrap_or(i32::MAX),
             })
             .collect())
     }
 
     async fn diff_file(
         &self,
-        base: String,
+        base: Option<String>,
         head: String,
         path: String,
         ignore_whitespace: Option<bool>,
     ) -> async_graphql::Result<FileDiff> {
         let repo = git::open(&self.path)?;
-        let info = if head == WORKING_SENTINEL {
-            git::diff_file_with_working(&repo, &base, &path, ignore_whitespace.unwrap_or(false))?
-        } else if base == WORKING_SENTINEL {
-            return Err("base cannot be __working__".into());
-        } else {
-            git::diff_file(
-                &repo,
-                &base,
-                &head,
-                &path,
-                ignore_whitespace.unwrap_or(false),
-            )?
-        };
+        let info = git::diff_file(
+            &repo,
+            base.as_deref(),
+            &head,
+            &path,
+            ignore_whitespace.unwrap_or(false),
+        )?;
         Ok(FileDiff {
             path: info.path,
             status: diff_status(info.status),
@@ -257,6 +278,7 @@ impl RepositoryObject {
 #[derive(SimpleObject)]
 struct Branch {
     name: String,
+    reference: String,
     is_head: bool,
     remote: Option<String>,
 }
@@ -277,6 +299,7 @@ struct TreeEntry {
 #[derive(SimpleObject)]
 struct FileContent {
     path: String,
+    display_path: String,
     content: String,
     size: i32,
     is_binary: bool,
@@ -309,6 +332,9 @@ fn diff_status(s: git::DiffStatus) -> DiffStatusKind {
 #[derive(SimpleObject)]
 struct DiffEntry {
     path: String,
+    display_path: String,
+    old_path: Option<String>,
+    old_display_path: Option<String>,
     status: DiffStatusKind,
     additions: i32,
     deletions: i32,

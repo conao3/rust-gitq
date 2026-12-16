@@ -1,0 +1,414 @@
+use super::{build_schema, graphql};
+use git2::{Oid, Repository, Signature};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
+};
+use tauri::{
+    WebviewWindow, WebviewWindowBuilder,
+    ipc::{CallbackFn, InvokeBody},
+    test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context, noop_assets},
+    webview::InvokeRequest,
+};
+
+static NEXT_FIXTURE: AtomicUsize = AtomicUsize::new(0);
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-fixtures");
+        fs::create_dir_all(&base).unwrap();
+        loop {
+            let n = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+            let path = base.join(format!("repo-{}-{n}", std::process::id()));
+            match fs::create_dir(&path) {
+                Ok(()) => return Self(path),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => panic!("could not create fixture: {error}"),
+            }
+        }
+    }
+
+    fn repo(&self) -> Repository {
+        Repository::init(&self.0).unwrap()
+    }
+
+    fn path(&self) -> &str {
+        self.0.to_str().unwrap()
+    }
+
+    fn write(&self, name: impl AsRef<Path>, value: &[u8]) {
+        let path = self.0.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, value).unwrap();
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn commit(repo: &Repository, updates: &[(&Path, bool)], message: &str) -> Oid {
+    let mut index = repo.index().unwrap();
+    for &(name, add) in updates {
+        if add {
+            index.add_path(name).unwrap();
+        } else {
+            index.remove_path(name).unwrap();
+        }
+    }
+    index.write().unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    let parent = repo.head().ok().and_then(|head| head.peel_to_commit().ok());
+    let parents: Vec<_> = parent.iter().collect();
+    let author = Signature::new(
+        "Fixture Author",
+        "author@example.invalid",
+        &git2::Time::new(1_700_000_000, 0),
+    )
+    .unwrap();
+    repo.commit(Some("HEAD"), &author, &author, message, &tree, &parents)
+        .unwrap()
+}
+
+fn with_ipc(test: impl FnOnce(&WebviewWindow<MockRuntime>)) {
+    let app = mock_builder()
+        .manage(build_schema())
+        .invoke_handler(tauri::generate_handler![graphql])
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let window = WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    test(&window);
+}
+
+fn invoke(
+    window: &WebviewWindow<MockRuntime>,
+    query: &str,
+    variables: Option<String>,
+) -> Result<Value, Value> {
+    let response = get_ipc_response(
+        window,
+        InvokeRequest {
+            cmd: "graphql".to_owned(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: if cfg!(any(windows, target_os = "android")) {
+                "http://tauri.localhost"
+            } else {
+                "tauri://localhost"
+            }
+            .parse()
+            .unwrap(),
+            body: InvokeBody::Json(json!({ "query": query, "variables": variables })),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.to_owned(),
+        },
+    )?;
+    Ok(serde_json::from_str(&response.deserialize::<String>().unwrap()).unwrap())
+}
+
+fn query(window: &WebviewWindow<MockRuntime>, request: &str, vars: Value) -> Value {
+    invoke(window, request, Some(vars.to_string())).unwrap()
+}
+
+fn successful(response: &Value) -> &Value {
+    assert!(response.get("errors").is_none(), "{response}");
+    &response["data"]["repository"]
+}
+
+#[test]
+fn ipc_scopes_repositories_and_distinguishes_empty_missing_and_invalid_requests() {
+    let empty = Fixture::new();
+    let _empty = empty.repo();
+    let populated = Fixture::new();
+    let repo = populated.repo();
+    populated.write("one.txt", b"one\n");
+    commit(&repo, &[(Path::new("one.txt"), true)], "First commit");
+    with_ipc(|window| {
+        const BROWSE: &str = r#"query($repo: String!) {
+            repository(path: $repo) {
+                currentBranch
+                tree { name }
+                log(ref: "HEAD") { commits { message } hasMore }
+                file(path: "absent.txt") { content }
+            }
+        }"#;
+        let response = query(window, BROWSE, json!({ "repo": populated.path() }));
+        assert_eq!(
+            successful(&response)["tree"],
+            json!([{ "name": "one.txt" }])
+        );
+        assert_eq!(successful(&response)["file"], Value::Null);
+        let response = query(window, BROWSE, json!({ "repo": empty.path() }));
+        assert_eq!(successful(&response)["currentBranch"], "HEAD");
+        assert_eq!(successful(&response)["tree"], json!([]));
+        assert_eq!(
+            successful(&response)["log"],
+            json!({"commits": [], "hasMore": false})
+        );
+        let response = query(window, BROWSE, json!({ "repo": populated.path() }));
+        assert_eq!(
+            successful(&response)["log"]["commits"][0]["message"],
+            "First commit"
+        );
+        for variables in ["{}", "[]", "broken JSON", "null"] {
+            let result = invoke(window, "{ homePath }", Some(variables.to_owned()));
+            if variables == "{}" {
+                assert!(result.is_ok());
+            } else {
+                assert!(result.is_err(), "{result:?}");
+            }
+        }
+        let bad_ref = query(
+            window,
+            r#"query($repo: String!) {
+            repository(path: $repo) { file(path: "one.txt", ref: "refs/heads/nonexistent") { content } }
+        }"#,
+            json!({"repo": populated.path()}),
+        );
+        assert!(bad_ref["errors"].is_array(), "{bad_ref}");
+    });
+}
+
+#[test]
+fn ipc_diffs_initial_commit_binary_rename_and_literal_paths() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    fixture.write("old.txt", b"rename this file\n");
+    fixture.write("data.bin", b"\0\x01\x02");
+    fixture.write("a[1].txt", b"literal\n");
+    fixture.write("a1.txt", b"other\n");
+    let first = commit(
+        &repo,
+        &[
+            (Path::new("old.txt"), true),
+            (Path::new("data.bin"), true),
+            (Path::new("a[1].txt"), true),
+            (Path::new("a1.txt"), true),
+        ],
+        "Initial",
+    );
+    fs::rename(fixture.0.join("old.txt"), fixture.0.join("new.txt")).unwrap();
+    fixture.write("a[1].txt", b"literal addition\n");
+    fixture.write("a1.txt", b"unrelated addition\n");
+    let second = commit(
+        &repo,
+        &[
+            (Path::new("old.txt"), false),
+            (Path::new("new.txt"), true),
+            (Path::new("a[1].txt"), true),
+            (Path::new("a1.txt"), true),
+        ],
+        "Modify",
+    );
+    with_ipc(|window| {
+        const DIFF: &str = r#"query($repo: String!, $base: String, $head: String!, $path: String!) {
+            repository(path: $repo) {
+                diff(base: $base, head: $head) { path status oldPath additions deletions }
+                diffFile(base: $base, head: $head, path: $path) {
+                    isBinary hunks { lines { content } }
+                }
+            }
+        }"#;
+        let response = query(
+            window,
+            DIFF,
+            json!({ "repo": fixture.path(), "head": first.to_string(), "path": "data.bin" }),
+        );
+        let data = successful(&response);
+        assert_eq!(data["diff"].as_array().unwrap().len(), 4);
+        assert_eq!(data["diffFile"], json!({ "isBinary": true, "hunks": [] }));
+        let binary = data["diff"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["path"] == "data.bin")
+            .unwrap();
+        assert_eq!(binary["additions"], 0);
+
+        let response = query(
+            window,
+            DIFF,
+            json!({
+                "repo": fixture.path(), "base": first.to_string(), "head": second.to_string(), "path": "a[1].txt",
+            }),
+        );
+        let data = successful(&response);
+        assert!(data["diff"].as_array().unwrap().iter().any(|entry| {
+            entry["status"] == "RENAMED"
+                && entry["oldPath"] == "old.txt"
+                && entry["path"] == "new.txt"
+        }));
+        let lines = &data["diffFile"]["hunks"][0]["lines"];
+        assert_eq!(
+            lines,
+            &json!([{ "content": "literal\n" }, { "content": "literal addition\n" }])
+        );
+    });
+}
+
+#[test]
+fn ipc_log_peels_tags_validates_paging_and_marks_detached_head() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    fixture.write("a", b"first\n");
+    let first = commit(&repo, &[(Path::new("a"), true)], "First");
+    fixture.write("a", b"second\n");
+    let second = commit(&repo, &[(Path::new("a"), true)], "Second");
+    let object = repo.find_object(second, None).unwrap();
+    let author = Signature::now("Fixture Author", "author@example.invalid").unwrap();
+    repo.tag("release", &object, &author, "Annotated tag", false)
+        .unwrap();
+    repo.set_head_detached(second).unwrap();
+    with_ipc(|window| {
+        const LOG: &str = r#"query($repo: String!, $skip: Int!, $limit: Int!) {
+            repository(path: $repo) {
+                log(ref: "refs/tags/release", skip: $skip, limit: $limit) {
+                    hasMore commits { oid decorations { kind } }
+                }
+            }
+        }"#;
+        let response = query(
+            window,
+            LOG,
+            json!({"repo": fixture.path(), "skip": 0, "limit": 1}),
+        );
+        let data = successful(&response);
+        assert_eq!(data["log"]["hasMore"], true);
+        let commit = &data["log"]["commits"][0];
+        assert_eq!(commit["oid"], second.to_string());
+        assert!(
+            commit["decorations"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|d| d["kind"] == "HEAD")
+        );
+        let response = query(
+            window,
+            LOG,
+            json!({"repo": fixture.path(), "skip": 1, "limit": 1}),
+        );
+        let data = successful(&response);
+        assert_eq!(data["log"]["hasMore"], false);
+        assert_eq!(data["log"]["commits"][0]["oid"], first.to_string());
+        for (skip, limit) in [(-1, 1), (0, 0), (0, 201)] {
+            let response = query(
+                window,
+                LOG,
+                json!({"repo": fixture.path(), "skip": skip, "limit": limit}),
+            );
+            assert!(response["errors"].is_array(), "{response}");
+        }
+    });
+}
+
+#[test]
+fn ipc_browses_bare_repositories_and_compares_tracked_working_changes() {
+    let bare = Fixture::new();
+    let _repo = Repository::init_bare(&bare.0).unwrap();
+    let working = Fixture::new();
+    let repo = working.repo();
+    working.write(".gitignore", b"scratch/\n");
+    working.write("tracked.txt", b"before\n");
+    commit(
+        &repo,
+        &[
+            (Path::new(".gitignore"), true),
+            (Path::new("tracked.txt"), true),
+        ],
+        "First",
+    );
+    working.write("tracked.txt", b"after\n");
+    working.write("untracked.txt", b"not staged\n");
+
+    with_ipc(|window| {
+        const WORKING: &str = r#"query($repo: String!) {
+            repository(path: $repo) {
+                hasWorkingTree
+                tree(ref: "__working__") { name }
+                diff(base: "HEAD", head: "__working__") { path status additions deletions }
+            }
+        }"#;
+        let response = query(window, WORKING, json!({"repo": working.path()}));
+        let data = successful(&response);
+        assert_eq!(data["hasWorkingTree"], true);
+        assert_eq!(data["tree"][0]["name"], ".gitignore");
+        assert_eq!(
+            data["diff"],
+            json!([{"path":"tracked.txt","status":"MODIFIED","additions":1,"deletions":1}])
+        );
+        let response = query(
+            window,
+            r#"query($repo: String!) {
+            repository(path: $repo) { hasWorkingTree tree { path } }
+        }"#,
+            json!({"repo": bare.path()}),
+        );
+        assert_eq!(
+            successful(&response),
+            &json!({ "hasWorkingTree": false, "tree": [] })
+        );
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn ipc_round_trips_non_utf8_paths_and_restricts_working_tree_previews() {
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    let raw = Path::new(std::ffi::OsStr::from_bytes(b"example-\xff.txt"));
+    let other = Path::new("example-�.txt");
+    fixture.write(raw, b"raw path\n");
+    fixture.write(other, b"utf8 path\n");
+    fixture.write(".gitignore", b"fixture\n");
+    symlink(".git", fixture.0.join("metadata-link")).unwrap();
+    commit(&repo, &[(raw, true), (other, true)], "File names");
+    with_ipc(|window| {
+        const TREE: &str = r#"query($repo: String!, $ref: String) {
+            repository(path: $repo) { tree(ref: $ref) { path name } }
+        }"#;
+        const FILE: &str = r#"query($repo: String!, $path: String!, $ref: String) {
+            repository(path: $repo) { file(path: $path, ref: $ref) { content } }
+        }"#;
+        for reference in ["HEAD", "__working__"] {
+            let response = query(
+                window,
+                TREE,
+                json!({"repo": fixture.path(), "ref": reference}),
+            );
+            let entries = successful(&response)["tree"].as_array().unwrap();
+            assert!(
+                entries
+                    .iter()
+                    .all(|e| e["name"] != ".git" && e["name"] != "metadata-link")
+            );
+            let raw = entries
+                .iter()
+                .find(|e| e["name"] == "example-\\xff.txt")
+                .unwrap();
+            let response = query(
+                window,
+                FILE,
+                json!({"repo": fixture.path(), "path": raw["path"], "ref": reference}),
+            );
+            assert_eq!(successful(&response)["file"]["content"], "raw path\n");
+        }
+        for path in [".git/HEAD", "metadata-link/HEAD", "./ignored"] {
+            let response = query(
+                window,
+                FILE,
+                json!({"repo": fixture.path(), "path": path, "ref": "__working__"}),
+            );
+            assert!(response["errors"].is_array(), "{response}");
+        }
+    });
+}

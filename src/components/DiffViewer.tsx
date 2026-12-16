@@ -1,19 +1,10 @@
 import { DiffEditor, type DiffEditorProps } from "@monaco-editor/react";
 import { useState, useCallback, useLayoutEffect, useRef } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { graphql } from "../graphql";
+import { useRepositoryFile } from "../lib/repository-file";
+import type { DiffEntry } from "./ChangedFiles";
+import { QueryState } from "./QueryState";
 import { getLang } from "../lib/lang";
 import type { editor } from "monaco-editor";
-
-type FileResult = {
-  repository: {
-    file: { content: string; isBinary: boolean } | null;
-  };
-};
-
-const FILE_QUERY = `query File($path: String!, $ref: String) {
-  repository { file(path: $path, ref: $ref) { content isBinary } }
-}`;
 
 function SafeDiffEditor(props: DiffEditorProps) {
   const editorRef = useRef<editor.IStandaloneDiffEditor | null>(null);
@@ -36,14 +27,16 @@ function SafeDiffEditor(props: DiffEditorProps) {
 }
 
 export function DiffPanel({
-  selectedFile,
+  file,
+  repo,
   compareBase,
   compareHead,
   layout,
   hideWhitespace,
 }: {
-  selectedFile: string | null;
-  compareBase: string;
+  file: DiffEntry | null;
+  repo: string;
+  compareBase: string | null;
   compareHead: string;
   layout: "unified" | "split";
   hideWhitespace: boolean;
@@ -54,42 +47,32 @@ export function DiffPanel({
     requestAnimationFrame(() => setReady(true));
   }, []);
 
-  const { data: originalFile, isLoading: isLoadingOriginal } = useQuery({
-    queryKey: ["file", selectedFile, compareBase],
-    queryFn: () =>
-      graphql<FileResult>(FILE_QUERY, {
-        path: selectedFile!,
-        ref: compareBase,
-      }).then((d) => d.repository.file),
-    enabled: !!selectedFile,
-  });
+  const original = useRepositoryFile(
+    repo,
+    file && compareBase !== null && file.status !== "ADDED"
+      ? (file.oldPath ?? file.path)
+      : null,
+    compareBase,
+  );
+  const modified = useRepositoryFile(
+    repo,
+    file && file.status !== "DELETED" ? file.path : null,
+    compareHead,
+  );
 
-  const { data: modifiedFile, isLoading: isLoadingModified } = useQuery({
-    queryKey: ["file", selectedFile, compareHead],
-    queryFn: () =>
-      graphql<FileResult>(FILE_QUERY, {
-        path: selectedFile!,
-        ref: compareHead,
-      }).then((d) => d.repository.file),
-    enabled: !!selectedFile,
-    refetchInterval: compareHead === "__working__" ? 2000 : false,
-  });
-
-  if (!selectedFile) {
-    return (
-      <div className="flex flex-1 items-center justify-center text-neutral-500">
-        Select a file to view diff
-      </div>
-    );
+  if (!file) {
+    return <QueryState>Select a file to view its diff</QueryState>;
   }
 
-  if (isLoadingOriginal || isLoadingModified) {
-    return (
-      <div className="flex items-center gap-2 px-4 py-3 text-sm text-neutral-400">
-        <span className="inline-block h-4 w-4 animate-spin rounded-full border-2 border-neutral-600 border-t-neutral-300" />
-        Loading...
-      </div>
-    );
+  const error = original.error ?? modified.error;
+  if (error || original.isLoading || modified.isLoading) {
+    return <QueryState error={error}>Loading diff…</QueryState>;
+  }
+
+  const originalFile = original.data;
+  const modifiedFile = modified.data;
+  if (!originalFile && !modifiedFile) {
+    return <QueryState>File content is unavailable</QueryState>;
   }
 
   if (originalFile?.isBinary || modifiedFile?.isBinary) {
@@ -105,7 +88,7 @@ export function DiffPanel({
       <SafeDiffEditor
         original={originalFile?.content ?? ""}
         modified={modifiedFile?.content ?? ""}
-        language={getLang(selectedFile)}
+        language={getLang(file.displayPath)}
         theme="vs-dark"
         onMount={handleMount}
         options={{

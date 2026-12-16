@@ -1,7 +1,8 @@
 import clsx from "clsx";
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { graphql } from "../graphql";
+import { repositoryQuery } from "../graphql";
+import { QueryState } from "./QueryState";
 import {
   ChevronRightIcon,
   FolderIcon,
@@ -18,7 +19,7 @@ import {
 } from "lucide-react";
 
 type TreeEntry = { name: string; path: string; entryType: "BLOB" | "TREE" };
-type TreeData = { repository: { tree: TreeEntry[] } };
+type TreeData = { tree: TreeEntry[] };
 
 const CODE_EXTS = new Set([
   "rs",
@@ -131,12 +132,14 @@ function getFileIcon(name: string) {
 
 function TreeNode({
   entry,
+  repo,
   currentRef,
   selectedFile,
   onSelectFile,
   depth,
 }: {
   entry: TreeEntry;
+  repo: string;
   currentRef: string | null;
   selectedFile: string | null;
   onSelectFile: (path: string) => void;
@@ -144,13 +147,18 @@ function TreeNode({
 }) {
   const [expanded, setExpanded] = useState(false);
 
-  const { data: children = [] } = useQuery({
-    queryKey: ["tree", currentRef, entry.path],
+  const {
+    data: children = [],
+    error,
+    isLoading,
+  } = useQuery({
+    queryKey: ["tree", repo, currentRef, entry.path],
     queryFn: () =>
-      graphql<TreeData>(
+      repositoryQuery<TreeData>(
+        repo,
         `
-          query Tree($path: String, $ref: String) {
-            repository {
+          query Tree($repo: String!, $path: String, $ref: String) {
+            repository(path: $repo) {
               tree(path: $path, ref: $ref) {
                 name
                 path
@@ -160,7 +168,7 @@ function TreeNode({
           }
         `,
         { path: entry.path, ref: currentRef },
-      ).then((d) => d.repository.tree),
+      ).then((d) => d.tree),
     enabled: expanded && entry.entryType === "TREE",
   });
 
@@ -177,10 +185,13 @@ function TreeNode({
 
   return (
     <div>
-      <div
+      <button
+        type="button"
         onClick={toggle}
+        aria-expanded={isTree ? expanded : undefined}
+        aria-current={isSelected ? "true" : undefined}
         className={clsx(
-          "group flex cursor-pointer items-center gap-1.5 py-[3px] pr-3 hover:bg-neutral-700/50",
+          "group flex w-full cursor-pointer items-center gap-1.5 py-[3px] pr-3 text-left hover:bg-neutral-700/50",
           isSelected ? "bg-neutral-700/70 text-white" : "text-neutral-300",
         )}
         style={{ paddingLeft: `${depth * 12 + 8}px` }}
@@ -206,7 +217,12 @@ function TreeNode({
           <span className="shrink-0">{getFileIcon(entry.name)}</span>
         )}
         <span className="truncate text-[13px]">{entry.name}</span>
-      </div>
+      </button>
+      {expanded && (error || isLoading || children.length === 0) && (
+        <QueryState error={error}>
+          {isLoading ? "Loading folder…" : "Empty folder"}
+        </QueryState>
+      )}
       {expanded && children.length > 0 && (
         <div className="relative">
           <div
@@ -217,6 +233,7 @@ function TreeNode({
             <TreeNode
               key={child.path}
               entry={child}
+              repo={repo}
               currentRef={currentRef}
               selectedFile={selectedFile}
               onSelectFile={onSelectFile}
@@ -230,21 +247,28 @@ function TreeNode({
 }
 
 export function FileTree({
+  repo,
   currentRef,
   selectedFile,
   onSelectFile,
 }: {
+  repo: string;
   currentRef: string | null;
   selectedFile: string | null;
   onSelectFile: (path: string) => void;
 }) {
-  const { data: entries = [] } = useQuery({
-    queryKey: ["tree", currentRef],
+  const {
+    data: entries = [],
+    error,
+    isLoading,
+  } = useQuery({
+    queryKey: ["tree", repo, currentRef],
     queryFn: () =>
-      graphql<TreeData>(
+      repositoryQuery<TreeData>(
+        repo,
         `
-          query Tree($ref: String) {
-            repository {
+          query Tree($repo: String!, $ref: String) {
+            repository(path: $repo) {
               tree(ref: $ref) {
                 name
                 path
@@ -254,16 +278,21 @@ export function FileTree({
           }
         `,
         { ref: currentRef },
-      ).then((d) => d.repository.tree),
-    enabled: !!currentRef,
+      ).then((d) => d.tree),
   });
 
   return (
     <div className="w-64 shrink-0 overflow-y-auto border-r border-neutral-700 bg-neutral-850 py-1 text-sm">
+      {(error || isLoading || entries.length === 0) && (
+        <QueryState error={error}>
+          {isLoading ? "Loading files…" : "No files at this ref"}
+        </QueryState>
+      )}
       {entries.map((entry) => (
         <TreeNode
           key={entry.path}
           entry={entry}
+          repo={repo}
           currentRef={currentRef}
           selectedFile={selectedFile}
           onSelectFile={onSelectFile}

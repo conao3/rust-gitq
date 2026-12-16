@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { graphql } from "../graphql";
+import { QueryState } from "./QueryState";
 
 type FsEntry = { name: string; path: string; isGitRepo: boolean };
 
@@ -15,7 +16,7 @@ export function DirBrowser({
     initialPath ?? null,
   );
 
-  const { data: homePath } = useQuery({
+  const { data: homePath, error: homeError } = useQuery({
     queryKey: ["homePath"],
     queryFn: () =>
       graphql<{ homePath: string }>(`
@@ -30,7 +31,11 @@ export function DirBrowser({
     if (homePath && currentPath === null) setCurrentPath(homePath);
   }, [homePath, currentPath]);
 
-  const { data: entries = [], isLoading } = useQuery({
+  const {
+    data: entries = [],
+    isLoading,
+    error: directoryError,
+  } = useQuery({
     queryKey: ["directory", currentPath],
     queryFn: () =>
       graphql<{ listDirectory: FsEntry[] }>(
@@ -50,18 +55,8 @@ export function DirBrowser({
 
   const pathSegments = currentPath?.split("/").filter(Boolean) || [];
 
-  const handleClick = async (entry: FsEntry) => {
+  const handleClick = (entry: FsEntry) => {
     if (entry.isGitRepo) {
-      await graphql(
-        `
-          query OpenRepo($path: String!) {
-            openRepository(path: $path) {
-              path
-            }
-          }
-        `,
-        { path: entry.path },
-      );
       onOpenRepo(entry.path);
     } else {
       setCurrentPath(entry.path);
@@ -94,28 +89,36 @@ export function DirBrowser({
       </div>
       <div className="flex-1 overflow-y-auto">
         {currentPath && currentPath !== "/" && (
-          <div
+          <button
+            type="button"
+            aria-label="Parent directory"
             onClick={() =>
               setCurrentPath(
                 currentPath.split("/").slice(0, -1).join("/") || "/",
               )
             }
-            className="flex cursor-pointer items-center gap-3 border-b border-neutral-800 px-4 py-2 text-sm hover:bg-neutral-800"
+            className="flex w-full cursor-pointer items-center gap-3 border-b border-neutral-800 px-4 py-2 text-left text-sm hover:bg-neutral-800"
           >
             <span className="text-neutral-500">..</span>
-          </div>
+          </button>
         )}
-        {isLoading && (
-          <div className="flex items-center gap-2 px-4 py-3 text-sm text-neutral-400">
-            <span className="inline-block h-4 w-4 animate-spin rounded-full border-2 border-neutral-600 border-t-neutral-300" />
-            Loading...
-          </div>
+        {(isLoading ||
+          !currentPath ||
+          homeError ||
+          directoryError ||
+          entries.length === 0) && (
+          <QueryState error={homeError ?? directoryError}>
+            {isLoading || !currentPath
+              ? "Loading directories…"
+              : "No visible subdirectories"}
+          </QueryState>
         )}
         {entries.map((entry) => (
-          <div
+          <button
+            type="button"
             key={entry.path}
             onClick={() => handleClick(entry)}
-            className="flex cursor-pointer items-center gap-3 border-b border-neutral-800 px-4 py-2 text-sm hover:bg-neutral-800"
+            className="flex w-full cursor-pointer items-center gap-3 border-b border-neutral-800 px-4 py-2 text-left text-sm hover:bg-neutral-800"
           >
             {entry.isGitRepo ? (
               <span className="shrink-0 rounded bg-green-900 px-1.5 py-0.5 text-xs text-green-300">
@@ -129,7 +132,7 @@ export function DirBrowser({
             >
               {entry.name}
             </span>
-          </div>
+          </button>
         ))}
       </div>
     </div>

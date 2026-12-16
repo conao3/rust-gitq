@@ -18,8 +18,9 @@ gitq is a desktop application that lets you discover and explore your local git 
 - **Repository view** — GitHub-like UI with file tree and file viewer once you open a repository
 - **File tree** — Expandable/collapsible directory tree, sorted directories-first
 - **File viewer** — View file contents with line numbers
-- **Branch switching** — Switch between local branches from the header
-- **Binary detection** — Gracefully handles binary files
+- **Branch switching** — Switch between HEAD, local or remote branches, and the working tree without checking anything out
+- **Binary detection** — Binary files are identified instead of displayed as text
+- **Changed-file filtering** — Narrow History and Compare by current or previous file path
 
 ## Screens
 
@@ -35,13 +36,13 @@ Directories that are git repositories are marked with a `repo` badge. Click one 
 
 ![Commit graph with the diff of the selected commit](images/history.png)
 
-The History tab shows the commit graph with branches and tags. Select a commit to see its changed files and diff.
+The History tab shows the commit graph with branches and tags. Select a commit to see its changed files and diff. The initial commit is compared against an empty tree.
 
 ### Compare
 
 ![Diff between the main branch and the working tree](images/compare.png)
 
-The Compare tab shows the changes between two refs, including the working tree, as a unified or split diff.
+The Compare tab shows the changes between two refs, including the working tree, as a unified or split diff. The changed-file filter is case-insensitive and also matches old paths when a file was renamed.
 
 ## Architecture
 
@@ -84,6 +85,8 @@ make dev-web   # run frontend only (in browser)
 make build     # production build
 make fmt       # format with treefmt (via nix)
 make clean     # remove build artifacts
+pnpm test      # test changed-file filtering
+(cd src-tauri && cargo test) # test the GraphQL IPC command with synthetic Git repositories
 ```
 
 ## License

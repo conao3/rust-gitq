@@ -10,18 +10,29 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 
-type Branch = { name: string; isHead: boolean; remote: string | null };
+export type Branch = {
+  name: string;
+  reference: string;
+  isHead: boolean;
+  remote: string | null;
+};
 
 export function BranchSelect({
   value,
   onChange,
   branches,
   placeholder,
+  label,
+  headLabel = "HEAD",
+  includeWorking = false,
 }: {
   value: string | null;
   onChange: (ref: string) => void;
   branches: Branch[];
   placeholder?: string;
+  label: string;
+  headLabel?: string;
+  includeWorking?: boolean;
 }) {
   const localBranches = branches.filter((b) => !b.remote);
   const remoteNames = [
@@ -29,12 +40,21 @@ export function BranchSelect({
   ];
 
   const displayText =
-    value === "__working__" ? "working" : value || placeholder || "select...";
+    value === "__working__"
+      ? "Working tree"
+      : value === "HEAD"
+        ? headLabel
+        : (branches.find((branch) => branch.reference === value)?.name ??
+          (value || placeholder || "Select a ref"));
 
   return (
     <DropdownMenu>
       <DropdownMenuTrigger asChild>
-        <button className="flex items-center gap-1 rounded border border-neutral-600 bg-neutral-700 px-2 py-1 text-sm hover:bg-neutral-600">
+        <button
+          type="button"
+          aria-label={`${label}: ${displayText}`}
+          className="flex items-center gap-1 rounded border border-neutral-600 bg-neutral-700 px-2 py-1 text-sm hover:bg-neutral-600"
+        >
           <span className={value === "__working__" ? "italic" : ""}>
             {displayText}
           </span>
@@ -43,16 +63,24 @@ export function BranchSelect({
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start">
         <DropdownMenuItem
-          className={value === "__working__" ? "italic bg-accent" : "italic"}
-          onSelect={() => onChange("__working__")}
+          className={value === "HEAD" ? "bg-accent" : ""}
+          onSelect={() => onChange("HEAD")}
         >
-          working
+          {headLabel}
         </DropdownMenuItem>
+        {includeWorking && (
+          <DropdownMenuItem
+            className={value === "__working__" ? "italic bg-accent" : "italic"}
+            onSelect={() => onChange("__working__")}
+          >
+            Working tree
+          </DropdownMenuItem>
+        )}
         {localBranches.map((b) => (
           <DropdownMenuItem
-            key={b.name}
-            className={value === b.name ? "bg-accent" : ""}
-            onSelect={() => onChange(b.name)}
+            key={b.reference}
+            className={value === b.reference ? "bg-accent" : ""}
+            onSelect={() => onChange(b.reference)}
           >
             {b.name}
           </DropdownMenuItem>
@@ -66,9 +94,9 @@ export function BranchSelect({
                 .filter((b) => b.remote === remote)
                 .map((b) => (
                   <DropdownMenuItem
-                    key={b.name}
-                    className={value === b.name ? "bg-accent" : ""}
-                    onSelect={() => onChange(b.name)}
+                    key={b.reference}
+                    className={value === b.reference ? "bg-accent" : ""}
+                    onSelect={() => onChange(b.reference)}
                   >
                     {b.name.slice(remote.length + 1)}
                   </DropdownMenuItem>
