@@ -86,7 +86,7 @@ pub fn branches(repo: &Repository) -> Result<Vec<BranchInfo>, String> {
         let (branch, kind) = branch.map_err(git_error)?;
         let raw = branch.get();
         // A lossy branch name cannot be resolved by libgit2's UTF-8 ref APIs.
-        let (Ok(reference), Ok(Some(name))) = (raw.name(), branch.name()) else {
+        let (Ok(reference), Ok(name)) = (raw.name(), branch.name()) else {
             continue;
         };
         let remote = match kind {
