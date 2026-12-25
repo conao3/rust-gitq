@@ -134,7 +134,8 @@ fn path_key(bytes: &[u8]) -> String {
     key
 }
 
-fn display_path(bytes: &[u8]) -> String {
+// Different invalid bytes stay distinguishable, unlike with U+FFFD replacement.
+fn escape_invalid_utf8(bytes: &[u8]) -> String {
     let mut display = String::new();
     for chunk in bytes.utf8_chunks() {
         display.push_str(chunk.valid());
@@ -160,7 +161,7 @@ fn path_from_bytes(bytes: &[u8]) -> Result<PathBuf, String> {
 
 fn repo_relative(key: &str) -> Result<(Vec<u8>, PathBuf), String> {
     let bytes = if let Some(raw) = key.strip_prefix(RAW_PATH_PREFIX) {
-        if !raw.is_ascii() || !raw.len().is_multiple_of(2) {
+        if !raw.bytes().all(|b| b.is_ascii_hexdigit()) || !raw.len().is_multiple_of(2) {
             return Err("Invalid repository path key".to_owned());
         }
         (0..raw.len())
@@ -265,7 +266,7 @@ pub fn tree(
             };
             let name = entry.name_bytes();
             Some(TreeEntry {
-                name: display_path(name),
+                name: escape_invalid_utf8(name),
                 path: joined_path(parent, name),
                 entry_type,
             })
@@ -284,14 +285,22 @@ pub struct FileContent {
     pub is_binary: bool,
 }
 
-fn file_content(path: &[u8], content: &[u8], is_binary: bool) -> FileContent {
+// Matches the NUL check that Git and libgit2 use to pick binary diffs, so that
+// file views and diffs agree.
+fn is_binary(content: &[u8]) -> bool {
+    const BYTES_TO_CHECK: usize = 8000;
+    content.iter().take(BYTES_TO_CHECK).any(|byte| *byte == 0)
+}
+
+fn file_content(path: &[u8], content: &[u8]) -> FileContent {
+    let is_binary = is_binary(content);
     FileContent {
         path: path_key(path),
-        display_path: display_path(path),
+        display_path: escape_invalid_utf8(path),
         content: if is_binary {
             String::new()
         } else {
-            String::from_utf8_lossy(content).into_owned()
+            escape_invalid_utf8(content)
         },
         size: content.len(),
         is_binary,
@@ -379,7 +388,7 @@ pub fn working_tree(repo: &Repository, subpath: Option<&str>) -> Result<Vec<Tree
             continue;
         };
         entries.push(TreeEntry {
-            name: display_path(name),
+            name: escape_invalid_utf8(name),
             path: joined_path(parent, name),
             entry_type,
         });
@@ -401,7 +410,7 @@ pub fn working_file(repo: &Repository, path: &str) -> Result<Option<FileContent>
         return Err("Expected a regular working-tree file".to_owned());
     }
     let content = fs::read(file).map_err(|err| err.to_string())?;
-    Ok(Some(file_content(&bytes, &content, content.contains(&0))))
+    Ok(Some(file_content(&bytes, &content)))
 }
 
 pub fn file(
@@ -422,7 +431,7 @@ pub fn file(
         return Ok(None);
     }
     let blob = repo.find_blob(entry.id()).map_err(git_error)?;
-    Ok(Some(file_content(&bytes, blob.content(), blob.is_binary())))
+    Ok(Some(file_content(&bytes, blob.content())))
 }
 
 #[derive(Copy, Clone)]
@@ -546,9 +555,9 @@ pub fn compare(
                 };
             Ok(DiffFileEntry {
                 path: path_key(path),
-                display_path: display_path(path),
+                display_path: escape_invalid_utf8(path),
                 old_path: old.map(path_key),
-                old_display_path: old.map(display_path),
+                old_display_path: old.map(escape_invalid_utf8),
                 status: delta_to_status(delta.status()),
                 additions,
                 deletions,
@@ -584,11 +593,11 @@ pub fn diff_file(
                     origin: line.origin(),
                     old_lineno: line.old_lineno(),
                     new_lineno: line.new_lineno(),
-                    content: String::from_utf8_lossy(line.content()).into_owned(),
+                    content: escape_invalid_utf8(line.content()),
                 });
             }
             hunks.push(DiffHunkInfo {
-                header: String::from_utf8_lossy(hunk.header()).trim_end().to_owned(),
+                header: escape_invalid_utf8(hunk.header()).trim_end().to_owned(),
                 old_start: hunk.old_start(),
                 old_lines: hunk.old_lines(),
                 new_start: hunk.new_start(),

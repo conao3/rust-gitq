@@ -19,7 +19,8 @@ gitq is a desktop application that lets you discover and explore your local git 
 - **File tree** — Expandable/collapsible directory tree, sorted directories-first
 - **File viewer** — View file contents with line numbers
 - **Branch switching** — Switch between HEAD, local or remote branches, and the working tree without checking anything out
-- **Binary detection** — Binary files are identified instead of displayed as text
+- **Binary detection**: Files with a NUL byte in their first 8000 bytes are identified as binary instead of displayed as text, as in Git diffs
+- **Non-UTF-8 content**: Bytes that are not valid UTF-8 are shown as `\xNN` in file names, files, and diffs
 - **Changed-file filtering** — Narrow History and Compare by current or previous file path
 
 ## Screens
@@ -64,7 +65,8 @@ Frontend (React + Tailwind)          Backend (Rust + Tauri 2)
 ## Prerequisites
 
 - [Nix](https://nixos.org/) with flakes enabled (provides all build dependencies)
-- Or manually: Rust, Node.js, pnpm
+- Or manually: Rust, Node.js, pnpm, and on Linux the system libraries installed by [the CI workflow](.github/workflows/ci.yml)
+- Network access to `cdn.jsdelivr.net` at run time, from which the file and diff viewers load Monaco Editor
 
 ## Getting Started
 
@@ -85,7 +87,7 @@ make dev-web   # run frontend only (in browser)
 make build     # production build
 make fmt       # format with treefmt (via nix)
 make clean     # remove build artifacts
-pnpm test      # test changed-file filtering
+pnpm test      # test frontend helpers
 (cd src-tauri && cargo test) # test the GraphQL IPC command with synthetic Git repositories
 ```
 

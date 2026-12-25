@@ -52,7 +52,6 @@ const EXT_TO_LANG: Record<string, string> = {
   ml: "ocaml",
   mli: "ocaml",
   r: "r",
-  R: "r",
   php: "php",
   pl: "perl",
   tf: "hcl",
@@ -71,6 +70,8 @@ export function getLang(filePath: string): string | undefined {
   if (lower === "makefile" || lower === "gnumakefile") return "makefile";
   if (lower === "dockerfile") return "dockerfile";
   if (lower === "cmakelists.txt") return "cmake";
-  const ext = name.includes(".") ? name.split(".").pop()! : "";
-  return EXT_TO_LANG[ext];
+  const ext = lower.includes(".") ? lower.split(".").pop()! : "";
+  return Object.prototype.hasOwnProperty.call(EXT_TO_LANG, ext)
+    ? EXT_TO_LANG[ext]
+    : undefined;
 }

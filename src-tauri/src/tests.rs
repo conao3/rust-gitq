@@ -412,3 +412,220 @@ fn ipc_round_trips_non_utf8_paths_and_restricts_working_tree_previews() {
         }
     });
 }
+
+const FILE_CONTENT: &str = r#"query($repo: String!, $path: String!, $ref: String) {
+    repository(path: $repo) { file(path: $path, ref: $ref) { content isBinary size } }
+}"#;
+
+const FILE_DIFF: &str = r#"query($repo: String!, $base: String, $head: String!, $path: String!) {
+    repository(path: $repo) {
+        diff(base: $base, head: $head) { path displayPath oldPath status additions deletions }
+        diffFile(base: $base, head: $head, path: $path) {
+            isBinary hunks { lines { origin content } }
+        }
+    }
+}"#;
+
+#[test]
+fn ipc_classifies_binary_content_like_git_in_every_view() {
+    let mut late_nul = b"text line\n".repeat(900);
+    late_nul.extend(b"\0\n");
+    let mut nul_at_limit = vec![b'a'; 8000];
+    nul_at_limit.push(0);
+    let mut nul_before_limit = vec![b'a'; 7999];
+    nul_before_limit.push(0);
+    let cases: [(&str, &[u8], bool); 6] = [
+        ("fields.log", b"8=FIX\x0135=A\x01\n", false),
+        ("late-nul.txt", &late_nul, false),
+        ("nul-at-limit.txt", &nul_at_limit, false),
+        ("nul-before-limit.bin", &nul_before_limit, true),
+        ("nul.bin", b"\0\x01\x02", true),
+        ("empty.txt", b"", false),
+    ];
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    for (name, content, _) in &cases {
+        fixture.write(name, content);
+    }
+    let updates: Vec<_> = cases.iter().map(|c| (Path::new(c.0), true)).collect();
+    commit(&repo, &updates, "Content kinds");
+    with_ipc(|window| {
+        let mut mismatches = Vec::new();
+        for (name, content, binary) in &cases {
+            let response = query(
+                window,
+                FILE_DIFF,
+                json!({"repo": fixture.path(), "head": "HEAD", "path": name}),
+            );
+            assert_eq!(
+                successful(&response)["diffFile"]["isBinary"],
+                *binary,
+                "diff of {name}"
+            );
+            for reference in ["HEAD", "__working__"] {
+                let response = query(
+                    window,
+                    FILE_CONTENT,
+                    json!({"repo": fixture.path(), "path": name, "ref": reference}),
+                );
+                let file = &successful(&response)["file"];
+                assert_eq!(file["size"], content.len());
+                if file["isBinary"] != *binary {
+                    mismatches.push(format!("{name} at {reference}"));
+                }
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:?}");
+    });
+}
+
+#[test]
+fn ipc_keeps_non_utf8_content_changes_visible() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    fixture.write("latin1.txt", b"caf\xe9 \xe6\x97\xa5\n");
+    let first = commit(&repo, &[(Path::new("latin1.txt"), true)], "Before");
+    fixture.write("latin1.txt", b"caf\xe8 \xe6\x97\xa5\n");
+    let second = commit(&repo, &[(Path::new("latin1.txt"), true)], "After");
+    with_ipc(|window| {
+        for (reference, expected) in [
+            (first.to_string(), "caf\\xe9 日\n"),
+            (second.to_string(), "caf\\xe8 日\n"),
+            ("__working__".to_owned(), "caf\\xe8 日\n"),
+        ] {
+            let response = query(
+                window,
+                FILE_CONTENT,
+                json!({"repo": fixture.path(), "path": "latin1.txt", "ref": reference}),
+            );
+            assert_eq!(successful(&response)["file"]["content"], expected);
+        }
+        let response = query(
+            window,
+            FILE_DIFF,
+            json!({
+                "repo": fixture.path(), "base": first.to_string(),
+                "head": second.to_string(), "path": "latin1.txt",
+            }),
+        );
+        assert_eq!(
+            successful(&response)["diffFile"]["hunks"][0]["lines"],
+            json!([
+                {"origin": "-", "content": "caf\\xe9 日\n"},
+                {"origin": "+", "content": "caf\\xe8 日\n"},
+            ])
+        );
+    });
+}
+
+#[test]
+fn ipc_rejects_malformed_raw_path_keys() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    fixture.write("\u{f}", b"control name\n");
+    commit(&repo, &[(Path::new("\u{f}"), true)], "Control name");
+    with_ipc(|window| {
+        for key in ["\0gitq:+f", "\0gitq:f", "\0gitq:zz", "\0gitq:", "\0other"] {
+            let response = query(
+                window,
+                FILE_CONTENT,
+                json!({"repo": fixture.path(), "path": key, "ref": "HEAD"}),
+            );
+            assert!(response["errors"].is_array(), "{key:?}: {response}");
+        }
+    });
+}
+
+#[cfg(unix)]
+#[test]
+fn ipc_diffs_renamed_non_utf8_paths() {
+    use std::os::unix::ffi::OsStrExt;
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    let old = Path::new(std::ffi::OsStr::from_bytes(b"dir-\xfe/old.txt"));
+    let new = Path::new(std::ffi::OsStr::from_bytes(b"dir-\xfe/new.txt"));
+    fixture.write(old, b"one\ntwo\nthree\nfour\n");
+    let first = commit(&repo, &[(old, true)], "Before");
+    fs::rename(fixture.0.join(old), fixture.0.join(new)).unwrap();
+    fixture.write(new, b"one\ntwo\nthree\nfour\nfive\n");
+    let second = commit(&repo, &[(old, false), (new, true)], "Rename");
+    with_ipc(|window| {
+        let key = "\0gitq:6469722dfe2f6e65772e747874";
+        let response = query(
+            window,
+            FILE_DIFF,
+            json!({
+                "repo": fixture.path(), "base": first.to_string(),
+                "head": second.to_string(), "path": key,
+            }),
+        );
+        let data = successful(&response);
+        assert_eq!(
+            data["diff"],
+            json!([{
+                "path": key, "displayPath": "dir-\\xfe/new.txt",
+                "oldPath": "\0gitq:6469722dfe2f6f6c642e747874",
+                "status": "RENAMED", "additions": 1, "deletions": 0,
+            }])
+        );
+        let lines = data["diffFile"]["hunks"][0]["lines"].as_array().unwrap();
+        assert_eq!(
+            lines.last().unwrap(),
+            &json!({"origin": "+", "content": "five\n"})
+        );
+    });
+}
+
+#[test]
+fn ipc_resolves_branch_names_literally() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    fixture.write("a", b"first\n");
+    let first = commit(&repo, &[(Path::new("a"), true)], "First");
+    fixture.write("a", b"second\n");
+    commit(&repo, &[(Path::new("a"), true)], "Second");
+    let target = repo.find_commit(first).unwrap();
+    let names = [
+        "@",
+        "$(touch);'\"&|",
+        "100%",
+        "__working__",
+        "v1-g1234567",
+        "日本語",
+    ];
+    for name in names {
+        repo.reference(&format!("refs/heads/{name}"), target.id(), false, "")
+            .unwrap();
+    }
+    with_ipc(|window| {
+        let response = query(
+            window,
+            "query($repo: String!) { repository(path: $repo) { branches { name reference } } }",
+            json!({"repo": fixture.path()}),
+        );
+        let branches = successful(&response)["branches"].as_array().unwrap();
+        for name in names {
+            let branch = branches.iter().find(|b| b["name"] == name).unwrap();
+            let response = query(
+                window,
+                r#"query($repo: String!, $ref: String!) { repository(path: $repo) {
+                    file(path: "a", ref: $ref) { content }
+                    log(ref: $ref) { commits { oid } }
+                    mergeBase(ref1: $ref, ref2: "HEAD")
+                    diff(base: $ref, head: "HEAD") { path }
+                } }"#,
+                json!({"repo": fixture.path(), "ref": branch["reference"]}),
+            );
+            assert_eq!(
+                successful(&response),
+                &json!({
+                    "file": {"content": "first\n"},
+                    "log": {"commits": [{"oid": first.to_string()}]},
+                    "mergeBase": first.to_string(),
+                    "diff": [{"path": "a"}],
+                }),
+                "{name}"
+            );
+        }
+    });
+}
