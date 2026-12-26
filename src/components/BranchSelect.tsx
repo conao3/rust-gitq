@@ -21,7 +21,6 @@ export function BranchSelect({
   value,
   onChange,
   branches,
-  placeholder,
   label,
   headLabel = "HEAD",
   includeWorking = false,
@@ -29,7 +28,6 @@ export function BranchSelect({
   value: string | null;
   onChange: (ref: string) => void;
   branches: Branch[];
-  placeholder?: string;
   label: string;
   headLabel?: string;
   includeWorking?: boolean;
@@ -45,7 +43,7 @@ export function BranchSelect({
       : value === "HEAD"
         ? headLabel
         : (branches.find((branch) => branch.reference === value)?.name ??
-          (value || placeholder || "Select a ref"));
+          (value || "Select a ref"));
 
   return (
     <DropdownMenu>

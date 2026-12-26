@@ -2,6 +2,7 @@ use git2::{ErrorCode, Oid, Patch, Repository};
 use std::{
     fmt::Write as _,
     fs,
+    hash::{BuildHasher, RandomState},
     io::ErrorKind,
     path::{Component, Path, PathBuf},
 };
@@ -739,6 +740,60 @@ fn run_git(command: &mut std::process::Command) -> Result<Vec<u8>, String> {
     Ok(output.stdout)
 }
 
+/// Returns one patch per commit, in the given order, from a single Git process.
+fn commit_patches(root: &Path, oids: &[&str]) -> Result<Vec<String>, String> {
+    // Without a revision, `git show` would show HEAD.
+    if oids.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Patches can contain any bytes, so an unpredictable marker separates them.
+    let marker = format!(
+        "{:016x}{:016x}",
+        RandomState::new().hash_one(0),
+        RandomState::new().hash_one(1)
+    );
+    let output = run_git(
+        std::process::Command::new("git")
+            .current_dir(root)
+            .args([
+                "show",
+                &format!("--format={marker} %H"),
+                "--patch",
+                "--root",
+                "--diff-merges=first-parent",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-show-signature",
+            ])
+            .args(oids)
+            .arg("--"),
+    )?;
+    let mut headers = oids
+        .iter()
+        .map(|oid| format!("{marker} {oid}\n").into_bytes())
+        .peekable();
+    let mut patches: Vec<Vec<u8>> = Vec::new();
+    for line in output.split_inclusive(|&byte| byte == b'\n') {
+        if headers.next_if(|header| header == line).is_some() {
+            patches.push(Vec::new());
+        } else {
+            patches
+                .last_mut()
+                .ok_or("Unexpected show output")?
+                .extend_from_slice(line);
+        }
+    }
+    if headers.next().is_some() {
+        return Err("Missing commit patch".into());
+    }
+    Ok(patches
+        .iter()
+        // Git puts a blank line between the header and a non-empty patch.
+        .map(|patch| escape_invalid_utf8(patch.strip_prefix(b"\n").unwrap_or(patch)))
+        .collect())
+}
+
 pub fn blame(
     repo: &Repository,
     path: &str,
@@ -808,22 +863,18 @@ pub fn blame(
         if !oid.is_zero() {
             let commit = repo.find_commit(oid).map_err(git_error)?;
             origin.commit = Some(commit_info(&commit));
-            let patch = run_git(std::process::Command::new("git").current_dir(&root).args([
-                "show",
-                "--format=",
-                "--patch",
-                "--root",
-                "--diff-merges=first-parent",
-                "--no-color",
-                "--no-ext-diff",
-                "--no-textconv",
-                &oid.to_string(),
-                "--",
-            ]))?;
-            origin.patch = escape_invalid_utf8(&patch);
         }
         groups.insert(oid, origins.len());
         origins.push(origin);
+    }
+    let oids: Vec<_> = origins
+        .iter()
+        .filter_map(|origin| Some(origin.commit.as_ref()?.oid.as_str()))
+        .collect();
+    let patches = commit_patches(&root, &oids)?;
+    let committed = origins.iter_mut().filter(|origin| origin.commit.is_some());
+    for (origin, patch) in committed.zip(patches) {
+        origin.patch = patch;
     }
     Ok(origins)
 }

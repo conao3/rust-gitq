@@ -29,6 +29,9 @@ jobs:
 
   rust:
     runs-on: ubuntu-latest
+    env:
+      # Debug info roughly doubles target/, which rust-cache restores on every run.
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Install Tauri system dependencies

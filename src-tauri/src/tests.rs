@@ -720,3 +720,84 @@ fn blame_follows_renames_and_preserves_invalid_bytes_in_patches() {
     assert_eq!(origins[0].commit.as_ref().unwrap().oid, first.to_string());
     assert!(origins[0].patch.contains("+\tvalue\\xfe"));
 }
+
+#[test]
+fn blame_pairs_each_commit_with_its_own_patch() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    let text = Path::new("text");
+    let data = Path::new("data");
+    fixture.write(".gitattributes", b"data diff\n");
+    fixture.write(text, b"root\ntwo\nthree\nfour\n");
+    fixture.write(data, b"plain\n");
+    commit(
+        &repo,
+        &[
+            (Path::new(".gitattributes"), true),
+            (text, true),
+            (data, true),
+        ],
+        "Root",
+    );
+    fixture.write(text, b"root\nnul\nthree\nfour\n");
+    fixture.write(data, b"a\0b\0\n\0\n");
+    let nul = commit(&repo, &[(text, true), (data, true)], "NUL");
+    fixture.write(text, b"root\nnul\ninvalid\nfour\n");
+    fixture.write(data, b"\xff\xfe no newline");
+    let invalid = commit(&repo, &[(text, true), (data, true)], "Invalid UTF-8");
+    fixture.write(text, b"root\nnul\ninvalid\nmerge\n");
+    let mut index = repo.index().unwrap();
+    index.add_path(text).unwrap();
+    index.write().unwrap();
+    let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+    let parents = [invalid, nul].map(|oid| repo.find_commit(oid).unwrap());
+    let author = parents[0].author();
+    repo.commit(
+        Some("HEAD"),
+        &author,
+        &author,
+        "Merge",
+        &tree,
+        &[&parents[0], &parents[1]],
+    )
+    .unwrap();
+
+    let origins = crate::git::blame(&repo, "text", None, 1, 4).unwrap();
+    assert_eq!(origins.len(), 4);
+    for (origin, message) in origins
+        .iter()
+        .zip(["Root", "NUL", "Invalid UTF-8", "Merge"])
+    {
+        let commit = origin.commit.as_ref().unwrap();
+        assert_eq!(commit.message, message);
+        let output = std::process::Command::new("git")
+            .current_dir(&fixture.0)
+            .args([
+                "show",
+                "--format=",
+                "--root",
+                "--diff-merges=first-parent",
+                "--no-color",
+                &commit.oid,
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let expected: String = output
+            .stdout
+            .utf8_chunks()
+            .flat_map(|chunk| {
+                let invalid = chunk.invalid().iter().map(|byte| format!("\\x{byte:02x}"));
+                std::iter::once(chunk.valid().to_owned()).chain(invalid)
+            })
+            .collect();
+        assert_eq!(origin.patch, expected, "{message}");
+    }
+    assert!(origins[1].patch.contains("+a\0b\0\n+\0\n"));
+    assert!(
+        origins[2]
+            .patch
+            .contains("+\\xff\\xfe no newline\n\\ No newline")
+    );
+    assert!(origins[3].patch.contains("-four\n+merge"));
+}
