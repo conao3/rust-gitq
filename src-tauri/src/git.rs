@@ -614,6 +614,7 @@ pub fn diff_file(
     })
 }
 
+#[derive(async_graphql::SimpleObject)]
 pub struct CommitInfo {
     pub oid: String,
     pub short_id: String,
@@ -636,6 +637,20 @@ pub struct Decoration {
     pub oid: String,
     pub name: String,
     pub kind: DecorKind,
+}
+
+fn commit_info(commit: &git2::Commit) -> CommitInfo {
+    let oid = commit.id().to_string();
+    let author = commit.author();
+    CommitInfo {
+        short_id: oid[..7].to_owned(),
+        oid,
+        message: String::from_utf8_lossy(commit.summary_bytes().unwrap_or_default()).into_owned(),
+        author_name: String::from_utf8_lossy(author.name_bytes()).into_owned(),
+        author_email: String::from_utf8_lossy(author.email_bytes()).into_owned(),
+        author_time: author.when().seconds(),
+        parent_ids: commit.parent_ids().map(|id| id.to_string()).collect(),
+    }
 }
 
 pub fn commit_log(
@@ -667,18 +682,7 @@ pub fn commit_log(
             continue;
         }
         let commit = repo.find_commit(oid).map_err(git_error)?;
-        let oid = oid.to_string();
-        let author = commit.author();
-        commits.push(CommitInfo {
-            short_id: oid[..7].to_owned(),
-            oid,
-            message: String::from_utf8_lossy(commit.summary_bytes().unwrap_or_default())
-                .into_owned(),
-            author_name: String::from_utf8_lossy(author.name_bytes()).into_owned(),
-            author_email: String::from_utf8_lossy(author.email_bytes()).into_owned(),
-            author_time: author.when().seconds(),
-            parent_ids: commit.parent_ids().map(|id| id.to_string()).collect(),
-        });
+        commits.push(commit_info(&commit));
         if commits.len() == limit {
             break;
         }
@@ -716,4 +720,110 @@ pub fn decorations(repo: &Repository) -> Result<Vec<Decoration>, String> {
         });
     }
     Ok(result)
+}
+
+#[derive(async_graphql::SimpleObject)]
+pub struct BlameOrigin {
+    pub lines: Vec<i32>,
+    pub commit: Option<CommitInfo>,
+    pub patch: String,
+}
+
+fn run_git(command: &mut std::process::Command) -> Result<Vec<u8>, String> {
+    let output = command
+        .output()
+        .map_err(|e| format!("Could not run Git: {e}"))?;
+    if !output.status.success() {
+        return Err(String::from_utf8_lossy(&output.stderr).trim().to_owned());
+    }
+    Ok(output.stdout)
+}
+
+pub fn blame(
+    repo: &Repository,
+    path: &str,
+    git_ref: Option<&str>,
+    start: i32,
+    end: i32,
+) -> Result<Vec<BlameOrigin>, String> {
+    if start < 1 || end < start || end - start >= 100 {
+        return Err("Select between 1 and 100 consecutive lines".into());
+    }
+    let (_, relative) = repo_relative(path)?;
+    let working = git_ref == Some("__working__");
+    let root = if working {
+        workdir(repo)?
+    } else {
+        repo.workdir().unwrap_or(repo.path()).to_owned()
+    };
+    let mut command = std::process::Command::new("git");
+    command
+        .current_dir(&root)
+        .args([
+            "--literal-pathspecs",
+            "blame",
+            "--porcelain",
+            "--no-textconv",
+            "-L",
+        ])
+        .arg(format!("{start},{end}"));
+    let file = if working {
+        working_file(repo, path)?
+    } else {
+        let oid = resolve_commit(repo, git_ref.unwrap_or("HEAD"))?.to_string();
+        command.arg(&oid);
+        file(repo, path, Some(&oid))?
+    }
+    .ok_or("File not found at this ref")?;
+    if file.is_binary || file.content.lines().nth((end - 1) as usize).is_none() {
+        return Err("Select existing lines in a text file".into());
+    }
+    let output = run_git(command.arg("--").arg(relative))?;
+    let mut origins: Vec<BlameOrigin> = Vec::new();
+    let mut groups = std::collections::HashMap::<Oid, usize>::new();
+    let mut records = output.split(|&byte| byte == b'\n');
+    for line in start..=end {
+        // Each porcelain record has a header, optional metadata and a tab-prefixed source line.
+        let header = records
+            .next()
+            .and_then(|s| std::str::from_utf8(s).ok())
+            .ok_or("Missing blame header")?;
+        let mut fields = header.split_ascii_whitespace();
+        let oid = Oid::from_str(fields.next().ok_or("Missing blame commit")?).map_err(git_error)?;
+        if fields.nth(1).and_then(|s| s.parse().ok()) != Some(line)
+            || !records.any(|s| s.starts_with(b"\t"))
+        {
+            return Err("Unexpected blame output".into());
+        }
+        if let Some(&index) = groups.get(&oid) {
+            origins[index].lines.push(line);
+            continue;
+        }
+        let mut origin = BlameOrigin {
+            lines: vec![line],
+            commit: None,
+            patch: String::new(),
+        };
+        // Git uses an all-zero object ID for uncommitted lines.
+        if !oid.is_zero() {
+            let commit = repo.find_commit(oid).map_err(git_error)?;
+            origin.commit = Some(commit_info(&commit));
+            let patch = run_git(std::process::Command::new("git").current_dir(&root).args([
+                "show",
+                "--format=",
+                "--patch",
+                "--root",
+                "--diff-merges=first-parent",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                &oid.to_string(),
+                "--",
+            ]))?;
+            origin.patch = escape_invalid_utf8(&patch);
+        }
+        groups.insert(oid, origins.len());
+        origins.push(origin);
+    }
+    Ok(origins)
 }

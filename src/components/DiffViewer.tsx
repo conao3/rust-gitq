@@ -1,5 +1,7 @@
 import { DiffEditor, type DiffEditorProps } from "@monaco-editor/react";
-import { useState, useCallback, useLayoutEffect, useRef } from "react";
+import { useBlame } from "./Blame";
+import { diffSources } from "../lib/blame";
+import { useState, useLayoutEffect, useRef } from "react";
 import { useRepositoryFile } from "../lib/repository-file";
 import type { DiffEntry } from "./ChangedFiles";
 import { QueryState } from "./QueryState";
@@ -41,26 +43,19 @@ export function DiffPanel({
   layout: "unified" | "split";
   hideWhitespace: boolean;
 }) {
-  const [ready, setReady] = useState(false);
-
-  const handleMount = useCallback(() => {
-    requestAnimationFrame(() => setReady(true));
-  }, []);
-
+  const sources = file && diffSources(file, compareBase, compareHead);
   const original = useRepositoryFile(
     repo,
-    file && compareBase !== null && file.status !== "ADDED"
-      ? (file.oldPath ?? file.path)
-      : null,
+    sources?.original?.path ?? null,
     compareBase,
   );
   const modified = useRepositoryFile(
     repo,
-    file && file.status !== "DELETED" ? file.path : null,
+    sources?.modified?.path ?? null,
     compareHead,
   );
 
-  if (!file) {
+  if (!file || !sources) {
     return <QueryState>Select a file to view its diff</QueryState>;
   }
 
@@ -84,27 +79,69 @@ export function DiffPanel({
   }
 
   return (
-    <div className={ready ? "h-full" : "h-full invisible"}>
-      <SafeDiffEditor
-        original={originalFile?.content ?? ""}
-        modified={modifiedFile?.content ?? ""}
-        language={getLang(file.displayPath)}
-        theme="vs-dark"
-        onMount={handleMount}
-        options={{
-          readOnly: true,
-          minimap: { enabled: false },
-          scrollBeyondLastLine: false,
-          renderSideBySide: layout === "split",
-          ignoreTrimWhitespace: hideWhitespace,
-          hideUnchangedRegions: {
-            enabled: true,
-            contextLineCount: 2,
-            minimumLineCount: 1,
-            revealLineCount: 10,
-          },
-        }}
-      />
+    <TextDiff
+      key={JSON.stringify([repo, sources])}
+      repo={repo}
+      sources={sources}
+      layout={layout}
+      hideWhitespace={hideWhitespace}
+      original={originalFile?.content ?? ""}
+      modified={modifiedFile?.content ?? ""}
+      language={getLang(file.displayPath)}
+    />
+  );
+}
+
+function TextDiff({
+  repo,
+  sources,
+  layout,
+  hideWhitespace,
+  original,
+  modified,
+  language,
+}: {
+  repo: string;
+  sources: ReturnType<typeof diffSources>;
+  layout: "unified" | "split";
+  hideWhitespace: boolean;
+  original: string;
+  modified: string;
+  language: string | undefined;
+}) {
+  const [ready, setReady] = useState(false);
+  const { bind, action } = useBlame(repo);
+  return (
+    <div className="flex h-full flex-col">
+      <div className="flex justify-end border-b border-neutral-700 px-2">
+        {action}
+      </div>
+      <div className={ready ? "min-h-0 flex-1" : "invisible min-h-0 flex-1"}>
+        <SafeDiffEditor
+          original={original}
+          modified={modified}
+          language={language}
+          theme="vs-dark"
+          onMount={(editor) => {
+            bind(editor.getOriginalEditor(), sources.original);
+            bind(editor.getModifiedEditor(), sources.modified);
+            requestAnimationFrame(() => setReady(true));
+          }}
+          options={{
+            readOnly: true,
+            minimap: { enabled: false },
+            scrollBeyondLastLine: false,
+            renderSideBySide: layout === "split",
+            ignoreTrimWhitespace: hideWhitespace,
+            hideUnchangedRegions: {
+              enabled: true,
+              contextLineCount: 2,
+              minimumLineCount: 1,
+              revealLineCount: 10,
+            },
+          }}
+        />
+      </div>
     </div>
   );
 }

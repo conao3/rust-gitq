@@ -1,3 +1,4 @@
+import { useBlame } from "./Blame";
 import Editor from "@monaco-editor/react";
 import { useRepositoryFile } from "../lib/repository-file";
 import { QueryState } from "./QueryState";
@@ -43,12 +44,39 @@ export function FileViewer({
   }
 
   return (
+    <TextFile
+      key={JSON.stringify([repo, filePath, currentRef])}
+      repo={repo}
+      filePath={filePath}
+      currentRef={currentRef}
+      fileData={fileData}
+    />
+  );
+}
+
+function TextFile({
+  repo,
+  filePath,
+  currentRef,
+  fileData,
+}: {
+  repo: string;
+  filePath: string;
+  currentRef: string | null;
+  fileData: { displayPath: string; content: string };
+}) {
+  const { bind, action } = useBlame(repo);
+  return (
     <div className="flex flex-1 flex-col">
-      <div className="border-b border-neutral-700 bg-neutral-800 px-4 py-1.5 text-sm">
-        {fileData.displayPath}
+      <div className="flex items-center justify-between border-b border-neutral-700 bg-neutral-800 px-4 py-1.5 text-sm">
+        <span className="truncate">{fileData.displayPath}</span>
+        {action}
       </div>
       <div className="flex-1">
         <Editor
+          onMount={(editor) =>
+            bind(editor, { path: filePath, ref: currentRef })
+          }
           value={fileData.content}
           language={getLang(fileData.displayPath)}
           theme="vs-dark"

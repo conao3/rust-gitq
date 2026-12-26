@@ -629,3 +629,94 @@ fn ipc_resolves_branch_names_literally() {
         }
     });
 }
+
+#[test]
+fn blame_groups_selected_lines_and_includes_the_entire_commit_patch() {
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    let path = Path::new("-file name");
+    fixture.write(path, b"one\ntwo\nthree");
+    let first = commit(&repo, &[(path, true)], "Root");
+    fixture.write(path, b"one\nchanged\nthree");
+    fixture.write("other", b"also changed\n");
+    let second = commit(&repo, &[(path, true), (Path::new("other"), true)], "Update");
+    fixture.write(path, b"local\nchanged\nthree");
+    with_ipc(|window| {
+        let response = query(
+            window,
+            r#"query($repo: String!, $first: String!) {
+          repository(path: $repo) {
+            blame(path: "-file name", start: 1, end: 3) {
+              lines commit { oid message authorName authorEmail authorTime parentIds } patch
+            }
+            historical: blame(path: "-file name", ref: $first, start: 2, end: 2) { lines commit { oid } }
+            working: blame(path: "-file name", ref: "__working__", start: 1, end: 2) { lines commit { oid } patch }
+          }
+        }"#,
+            json!({"repo":fixture.path(), "first":first.to_string()}),
+        );
+        let result = successful(&response);
+        let origins = result["blame"].as_array().unwrap();
+        assert_eq!(origins.len(), 2);
+        assert_eq!(origins[0]["lines"], json!([1, 3]));
+        assert_eq!(origins[0]["commit"]["oid"], first.to_string());
+        assert!(origins[0]["patch"].as_str().unwrap().contains("+two"));
+        assert_eq!(origins[1]["lines"], json!([2]));
+        assert_eq!(
+            origins[1]["commit"],
+            json!({
+              "oid":second.to_string(), "message":"Update", "authorName":"Fixture Author",
+              "authorEmail":"author@example.invalid", "authorTime":1700000000, "parentIds":[first.to_string()]
+            })
+        );
+        let patch = origins[1]["patch"].as_str().unwrap();
+        assert!(patch.contains("-two\n+changed") && patch.contains("+also changed"));
+        assert_eq!(
+            result["historical"],
+            json!([{"lines":[2],"commit":{"oid":first.to_string()}}])
+        );
+        assert_eq!(
+            result["working"][0],
+            json!({"lines":[1],"commit":null,"patch":""})
+        );
+        assert_eq!(result["working"][1]["commit"]["oid"], second.to_string());
+    });
+}
+
+#[test]
+fn blame_rejects_invalid_ranges_paths_revisions_and_binary_files() {
+    use crate::git::blame;
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    fixture.write("text", b"line\n");
+    fixture.write("binary", b"x\0y");
+    commit(
+        &repo,
+        &[(Path::new("text"), true), (Path::new("binary"), true)],
+        "Files",
+    );
+    for (start, end) in [(0, 1), (-1, 1), (2, 1), (1, 2), (1, 101), (1, i32::MAX)] {
+        assert!(blame(&repo, "text", None, start, end).is_err());
+    }
+    for name in ["missing", "binary", "../text", ".git/config", "/text"] {
+        assert!(blame(&repo, name, None, 1, 1).is_err());
+    }
+    assert!(blame(&repo, "text", Some("--help"), 1, 1).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn blame_follows_renames_and_preserves_invalid_bytes_in_patches() {
+    use std::os::unix::ffi::OsStrExt;
+    let fixture = Fixture::new();
+    let repo = fixture.repo();
+    let old = Path::new("old");
+    let new = Path::new(std::ffi::OsStr::from_bytes(b"new-\xff"));
+    fixture.write(old, b"\tvalue\xfe\n");
+    let first = commit(&repo, &[(old, true)], "Create");
+    fs::rename(fixture.0.join(old), fixture.0.join(new)).unwrap();
+    commit(&repo, &[(old, false), (new, true)], "Rename");
+    let origins = crate::git::blame(&repo, "\0gitq:6e65772dff", None, 1, 1).unwrap();
+    assert_eq!(origins[0].commit.as_ref().unwrap().oid, first.to_string());
+    assert!(origins[0].patch.contains("+\tvalue\\xfe"));
+}

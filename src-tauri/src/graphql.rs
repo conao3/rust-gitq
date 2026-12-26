@@ -144,6 +144,17 @@ impl RepositoryObject {
         }))
     }
 
+    async fn blame(
+        &self,
+        path: String,
+        r#ref: Option<String>,
+        start: i32,
+        end: i32,
+    ) -> async_graphql::Result<Vec<git::BlameOrigin>> {
+        let repo = git::open(&self.path)?;
+        Ok(git::blame(&repo, &path, r#ref.as_deref(), start, end)?)
+    }
+
     async fn merge_base(&self, ref1: String, ref2: String) -> async_graphql::Result<String> {
         let repo = git::open(&self.path)?;
         Ok(git::merge_base(&repo, &ref1, &ref2)?)

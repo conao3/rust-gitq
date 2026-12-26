@@ -23,6 +23,12 @@ gitq is a desktop application that lets you discover and explore your local git 
 - **Non-UTF-8 content**: Bytes that are not valid UTF-8 are shown as `\xNN` in file names, files, and diffs
 - **Changed-file filtering** — Narrow History and Compare by current or previous file path
 
+### Find the commit that introduced a line
+
+In a file or on either side of a split diff, place the cursor on a line or select up to 100 consecutive lines. Click **Blame** or choose **Show originating commit diff** from the editor context menu. Use split view to select deleted lines.
+
+The dialog shows the author and the full patch across all files, relative to the first parent for merge commits. If several commits contributed to the selection, use the line list to switch between them. Uncommitted changes have no patch. Click **Back** or press Escape to return to the same editor position.
+
 ## Screens
 
 The screenshots in this section also show made-up demo repositories.
@@ -66,6 +72,7 @@ Frontend (React + Tailwind)          Backend (Rust + Tauri 2)
 
 - [Nix](https://nixos.org/) with flakes enabled (provides all build dependencies)
 - Or manually: Rust, Node.js, pnpm, and on Linux the system libraries installed by [the CI workflow](.github/workflows/ci.yml)
+- Git on the runtime `PATH` for `git blame` and `git show`
 - Network access to `cdn.jsdelivr.net` at run time, from which the file and diff viewers load Monaco Editor
 
 ## Getting Started
